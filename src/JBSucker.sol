@@ -1472,11 +1472,19 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         IJBTerminal feeTerminal = _primaryTerminalOf({forProjectId: FEE_PROJECT_ID, token: JBConstants.NATIVE_TOKEN});
         if (address(feeTerminal) == address(0)) return false;
 
-        // A low-level call keeps the bytecode small: the directory only returns terminals with code.
-        // forge-lint: disable-next-line(unchecked-call)
-        (paid,) = address(feeTerminal).call{value: amount}(
-            abi.encodeCall(IJBTerminal.pay, (FEE_PROJECT_ID, JBConstants.NATIVE_TOKEN, amount, beneficiary, 0, "", ""))
-        );
+        try feeTerminal.pay{value: amount}({
+            projectId: FEE_PROJECT_ID,
+            token: JBConstants.NATIVE_TOKEN,
+            amount: amount,
+            beneficiary: beneficiary,
+            minReturnedTokens: 0,
+            memo: "",
+            metadata: ""
+        }) {
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     /// @notice Retains a failed transport-payment refund as account-scoped native credit.
