@@ -24,9 +24,9 @@ import {JBMessageRoot} from "../structs/JBMessageRoot.sol";
 import {JBPeerChainContext} from "../structs/JBPeerChainContext.sol";
 import {JBSourceContext} from "../structs/JBSourceContext.sol";
 
-/// @notice Library with bytecode-heavy functions extracted from JBSucker to reduce child contract sizes.
-/// @dev These are `external` library functions, so they are deployed as a separate contract and called via
-/// DELEGATECALL. This avoids duplicating the bytecode in every sucker implementation.
+/// @notice Internal library with snapshot and merkle helper functions shared by `JBSucker` implementations.
+/// @dev All functions are `internal` and inlined into callers at compile time, avoiding external library linking and
+/// DELEGATECALL overhead.
 library JBSuckerLib {
     using JBRulesetMetadataResolver for JBRuleset;
 
@@ -39,11 +39,11 @@ library JBSuckerLib {
     uint256 internal constant _CURRENT_RULESET_OF_RETURN_BYTES = (9 + 19) * 32;
 
     //*********************************************************************//
-    // ------------------------- external views -------------------------- //
+    // ------------------------- internal views -------------------------- //
     //*********************************************************************//
 
     /// @notice Build the cross-chain accounting gossip bundle (the local chain's record plus known peer records).
-    /// @dev Extracted from `JBSucker.syncAccountingData` to reduce child contract bytecode. Called via DELEGATECALL.
+    /// @dev Helper for `JBSucker.syncAccountingData`.
     /// Each record carries its source chain's surplus and balance per context in that context's own currency, without
     /// price-feed valuation.
     /// @param directory The JB directory to look up controllers and terminals.
@@ -79,7 +79,7 @@ library JBSuckerLib {
     }
 
     /// @notice Build the cross-chain root message, carrying the accounting gossip bundle alongside the outbox root.
-    /// @dev Extracted from `JBSucker._buildSnapshotAndSend` to reduce child contract bytecode. Called via DELEGATECALL.
+    /// @dev Helper for `JBSucker._buildSnapshotAndSend`.
     /// Each accounting record carries its source chain's surplus and balance per context in that context's own
     /// currency, without price-feed valuation.
     /// @param directory The JB directory to look up controllers and terminals.
@@ -125,8 +125,7 @@ library JBSuckerLib {
         });
     }
 
-    /// @notice Compute a branch root from a leaf, branch, and index. Wraps MerkleLib.branchRoot so its
-    /// ~170 lines of unrolled assembly live in the library's bytecode instead of each sucker's.
+    /// @notice Compute a branch root from a leaf, branch, and index. Wraps `MerkleLib.branchRoot`.
     /// @param item The leaf hash.
     /// @param branch The 32-element merkle proof branch.
     /// @param index The leaf index.
@@ -136,8 +135,8 @@ library JBSuckerLib {
         return MerkleLib.branchRoot({item: item, branch: branch, index: index});
     }
 
-    /// @notice Compute the merkle tree root from branch and count. Loop-based replacement for the unrolled
-    /// MerkleLib.root() — saves ~3KB per sucker when called via DELEGATECALL instead of inlining.
+    /// @notice Compute the merkle tree root from branch and count using a compact loop-based replacement for the
+    /// unrolled `MerkleLib.root()`.
     /// @param branch The 32-element branch array (caller copies from storage to memory).
     /// @param count The number of leaves inserted into the tree.
     /// @return current The merkle root.
@@ -189,7 +188,7 @@ library JBSuckerLib {
     }
 
     /// @notice Folds a peer chain's source contexts into per-currency surplus and balance.
-    /// @dev Extracted from `JBSucker.peerChainContextsOf` to reduce child contract bytecode. Called via DELEGATECALL.
+    /// @dev Helper for `JBSucker.peerChainContextsOf`.
     /// The caller stores mapped remote-token keys in its local token namespace before this runs. This derives each
     /// token's authoritative accounting-context currency and merges entries that share BOTH currency AND decimals. The
     /// accounting-context currency is immutable, so re-resolving on each read is safe. Entries that share a currency

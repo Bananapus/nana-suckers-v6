@@ -8,19 +8,20 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 
 import {ICCIPRouter, IWrappedNativeToken} from "../interfaces/ICCIPRouter.sol";
 
-/// @notice Library with CCIP message building and sending logic extracted from JBCCIPSucker and JBSwapCCIPSucker
-/// to reduce child contract sizes.
-/// @dev These are `external` library functions, deployed as a separate contract and called via DELEGATECALL.
+/// @notice Internal library with CCIP message building and sending logic shared by `JBCCIPSucker` and
+/// `JBSwapCCIPSucker`.
+/// @dev All functions are `internal` and inlined into callers at compile time, so `address(this)` and balances belong
+/// to the calling sucker.
 library JBCCIPLib {
     // A library for safe ERC-20 operations.
     using SafeERC20 for IERC20;
 
     //*********************************************************************//
-    // ---------------------- external transactions ---------------------- //
+    // ---------------------- internal transactions ---------------------- //
     //*********************************************************************//
 
     /// @notice Prepare token amounts for CCIP: wrap native tokens, build token amounts array, approve router.
-    /// @dev Runs via DELEGATECALL so native ETH wrapping uses the caller's balance.
+    /// @dev Inlined into the calling sucker so native ETH wrapping uses the caller's balance.
     /// @param ccipRouter The CCIP router.
     /// @param token The token to bridge (may be NATIVE_TOKEN).
     /// @param amount The amount to bridge.
@@ -63,7 +64,7 @@ library JBCCIPLib {
     }
 
     /// @notice Build and send a CCIP message, then handle refunds.
-    /// @dev Runs via DELEGATECALL. Handles EVM2AnyMessage construction, getFee, ccipSend, and refund.
+    /// @dev Handles EVM2AnyMessage construction, getFee, ccipSend, and refund in the calling sucker's context.
     /// @dev Supports two fee modes:
     ///   - `transportPayment > 0`: pay CCIP fees in native ETH (existing behavior).
     ///   - `transportPayment == 0`: pay CCIP fees in LINK pulled from the caller via transferFrom.
@@ -156,7 +157,8 @@ library JBCCIPLib {
     }
 
     /// @notice Unwrap wrapped native tokens from received CCIP tokens if the delivered token matches the wrapped
-    /// native. @dev Runs via DELEGATECALL so `address(this).balance` refers to the calling contract.
+    /// native.
+    /// @dev Inlined into the calling sucker so `address(this).balance` refers to the calling contract.
     /// @param ccipRouter The CCIP router (used to look up wrapped native token).
     /// @param destTokenAmounts The token amounts delivered by CCIP (length 0 or 1).
     function unwrapReceivedTokens(ICCIPRouter ccipRouter, Client.EVMTokenAmount[] calldata destTokenAmounts) internal {
@@ -183,7 +185,7 @@ library JBCCIPLib {
     }
 
     //*********************************************************************//
-    // ----------------------- external views ---------------------------- //
+    // ----------------------- internal views ---------------------------- //
     //*********************************************************************//
 
     /// @notice Decode a typed CCIP message: abi.encode(uint8 type, bytes payload).
