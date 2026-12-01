@@ -24,6 +24,13 @@ import {JBRemoteToken} from "./structs/JBRemoteToken.sol";
 /// messages and the `StandardBridge` for ERC-20/native token transfers.
 contract JBOptimismSucker is JBSucker, IJBOptimismSucker {
     //*********************************************************************//
+    // --------------------------- custom errors ------------------------- //
+    //*********************************************************************//
+
+    /// @notice Thrown when a caller supplies a destination gas limit above the registry's configured maximum.
+    error JBOptimismSucker_MessagingGasLimitExceedsMax(uint256 gasLimit, uint256 maxGasLimit);
+
+    //*********************************************************************//
     // --------------- public immutable stored properties ---------------- //
     //*********************************************************************//
 
@@ -86,10 +93,12 @@ contract JBOptimismSucker is JBSucker, IJBOptimismSucker {
     /// @notice Uses the OP messenger to send accounting data over the bridge to the peer.
     /// @param transportPayment The amount of `msg.value` that is going to get paid for sending this message.
     /// @param snapshot The accounting snapshot to send to the remote peer.
+    /// @param messagingGasLimit The caller-supplied destination gas limit to request from the OP messenger.
     // forge-lint: disable-next-line(mixed-case-function)
     function _sendAccountingSnapshotOverAMB(
         uint256 transportPayment,
-        JBAccountingSnapshot memory snapshot
+        JBAccountingSnapshot memory snapshot,
+        uint256 messagingGasLimit
     )
         internal
         virtual
@@ -103,8 +112,7 @@ contract JBOptimismSucker is JBSucker, IJBOptimismSucker {
         OPMESSENGER.sendMessage({
             target: _toAddress(peer()),
             message: abi.encodeCall(JBSucker.fromRemoteAccounting, (snapshot)),
-            // Scale the destination gas with the bundle so a larger mesh's accounting still stores in one relay.
-            gasLimit: SafeCast.toUint32(_messagingGasLimit({accounts: snapshot.accounts}))
+            gasLimit: _validatedGasLimit(messagingGasLimit)
         });
     }
 
@@ -113,6 +121,7 @@ contract JBOptimismSucker is JBSucker, IJBOptimismSucker {
     /// @param transportPayment the amount of `msg.value` that is going to get paid for sending this message.
     /// @param token The token to bridge the outbox tree for.
     /// @param remoteToken Information about the remote token to bridge to.
+    /// @param messagingGasLimit The caller-supplied destination gas limit to request from the OP messenger.
     // forge-lint: disable-next-line(mixed-case-function)
     function _sendRootOverAMB(
         uint256 transportPayment,
@@ -120,7 +129,8 @@ contract JBOptimismSucker is JBSucker, IJBOptimismSucker {
         address token,
         uint256 amount,
         JBRemoteToken memory remoteToken,
-        JBMessageRoot memory message
+        JBMessageRoot memory message,
+        uint256 messagingGasLimit
     )
         internal
         virtual
@@ -162,8 +172,28 @@ contract JBOptimismSucker is JBSucker, IJBOptimismSucker {
         OPMESSENGER.sendMessage{value: nativeValue}({
             target: peerAddress,
             message: abi.encodeCall(JBSucker.fromRemote, (message)),
-            // Scale the destination gas with the bundle so a larger mesh's accounting still stores in one relay.
-            gasLimit: SafeCast.toUint32(_messagingGasLimit({accounts: message.accounts}))
+            gasLimit: _validatedGasLimit(messagingGasLimit)
         });
+    }
+
+    //*********************************************************************//
+    // ------------------------- internal views -------------------------- //
+    //*********************************************************************//
+
+    /// @notice Validates the caller-supplied destination gas limit against zero and the registry's configurable cap.
+    /// @dev On OP Stack L2->L1, an oversized gas limit can exceed the L1 block gas limit and make a withdrawal
+    /// permanently un-relayable (stranding bridged ETH). Checking the registry-governed cap prevents griefing while
+    /// letting governance raise or disable (`0`) the cap as chain gas limits evolve.
+    /// @param messagingGasLimit The caller-supplied destination gas limit.
+    /// @return gasLimit The validated gas limit cast to `uint32`.
+    function _validatedGasLimit(uint256 messagingGasLimit) internal view returns (uint32 gasLimit) {
+        if (messagingGasLimit == 0) revert JBSucker_ZeroMessagingGasLimit();
+        uint256 maxGasLimit = REGISTRY.maxMessagingGasLimit();
+        if (maxGasLimit != 0 && messagingGasLimit > maxGasLimit) {
+            revert JBOptimismSucker_MessagingGasLimitExceedsMax({
+                gasLimit: messagingGasLimit, maxGasLimit: maxGasLimit
+            });
+        }
+        return SafeCast.toUint32(messagingGasLimit);
     }
 }

@@ -99,12 +99,16 @@ library JBCCIPLib {
         address router = address(ccipRouter);
         uint64 chainSel = remoteChainSelector;
 
-        // Build the CCIP message.
+        // Build the CCIP message. Allow out-of-order execution so a message sent with an under-provisioned
+        // caller-supplied gas limit cannot head-of-line block subsequent messages on the lane; both `fromRemote` and
+        // `fromRemoteAccounting` are nonce/timestamp-gated for out-of-order delivery.
         Client.EVM2AnyMessage memory message = Client.EVM2AnyMessage({
             receiver: abi.encode(peerAddress),
             data: encodedPayload,
             tokenAmounts: tokenAmounts,
-            extraArgs: Client._argsToBytes(Client.EVMExtraArgsV1({gasLimit: gasLimit})),
+            extraArgs: Client._argsToBytes(
+                Client.GenericExtraArgsV2({gasLimit: gasLimit, allowOutOfOrderExecution: true})
+            ),
             feeToken: feeToken
         });
 

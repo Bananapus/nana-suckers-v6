@@ -65,7 +65,7 @@ import {JBRemoteToken} from "./structs/JBRemoteToken.sol";
 ///   toRemote(USDC) -> CCIP bridge USDC -> Ethereum receives USDC -> swap USDC->ETH on best V3/V4 pool
 ///
 /// **Gas limit configuration**: When mapping tokens for swap suckers via `mapToken`, set
-/// `JBTokenMapping.minGas` to at least 600,000. Combined with the base `MESSENGER_BASE_GAS_LIMIT`
+/// `JBTokenMapping.minGas` to at least 600,000. Combined with the caller-supplied messaging gas limit
 /// of 300,000, this provides ~900,000 gas for `ccipReceive` — sufficient for V3/V4 swap execution,
 /// TWAP oracle consultation, and slippage computation. Insufficient gas causes the CCIP message to
 /// fail on delivery, requiring manual re-execution via CCIP's ManualExecution mechanism.
@@ -601,6 +601,7 @@ contract JBSwapCCIPSucker is JBCCIPSucker, IUnlockCallback, IUniswapV3SwapCallba
     /// @param amount The amount of local tokens to bridge.
     /// @param remoteToken The remote token configuration (including minGas).
     /// @param suckerMessage The merkle root message to send to the remote chain.
+    /// @param messagingGasLimit The caller-supplied destination gas limit to request from CCIP.
     // forge-lint: disable-next-line(mixed-case-function)
     function _sendRootOverAMB(
         uint256 transportPayment,
@@ -608,11 +609,14 @@ contract JBSwapCCIPSucker is JBCCIPSucker, IUnlockCallback, IUniswapV3SwapCallba
         address token,
         uint256 amount,
         JBRemoteToken memory remoteToken,
-        JBMessageRoot memory suckerMessage
+        JBMessageRoot memory suckerMessage,
+        uint256 messagingGasLimit
     )
         internal
         override
     {
+        if (messagingGasLimit == 0) revert JBSucker_ZeroMessagingGasLimit();
+
         Client.EVMTokenAmount[] memory tokenAmounts;
         bytes memory encodedPayload;
 
@@ -658,7 +662,7 @@ contract JBSwapCCIPSucker is JBCCIPSucker, IUnlockCallback, IUniswapV3SwapCallba
                 transportPayment: transportPayment,
                 feeToken: feeToken,
                 feeTokenPayer: feeToken != address(0) ? _msgSender() : address(0),
-                gasLimit: MESSENGER_BASE_GAS_LIMIT + remoteToken.minGas,
+                gasLimit: messagingGasLimit + remoteToken.minGas,
                 encodedPayload: encodedPayload,
                 tokenAmounts: tokenAmounts,
                 refundRecipient: _msgSender()
