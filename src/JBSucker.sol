@@ -122,7 +122,7 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// @notice Thrown when a send is attempted but there is nothing new in the outbox to bridge.
     error JBSucker_NothingToSend(address token, uint256 outboxBalance, uint256 treeCount, uint256 numberOfClaimsSent);
 
-    /// @notice Thrown when an account attempts to claim a retained failed-fee refund but is owed nothing.
+    /// @notice Thrown when no retained failed `toRemoteFee` exists for the given account.
     error JBSucker_NoRetainedToRemoteFee(address account);
 
     /// @notice Thrown when an account attempts to claim a retained failed transport-payment refund but is owed nothing.
@@ -265,6 +265,13 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// @notice The timestamp after which the sucker is entirely deprecated.
     uint256 internal deprecatedAfter;
 
+    /// @notice Tracks whether individual outbox leaves in a given token's merkle tree have been exited through the
+    /// emergency hatch (to prevent double-exiting).
+    /// @dev Kept in its own mapping instead of hashing `terminalToken` into `_executedFor`, avoiding a 160-bit
+    /// truncated address key.
+    /// @custom:param token The token to get the emergency-exited bitmap of.
+    mapping(address token => BitMaps.BitMap) internal _emergencyExitedFor;
+
     /// @notice Tracks whether individual leaves in a given token's merkle tree have been executed (to prevent
     /// double-spending).
     /// @dev A leaf is "executed" when the tokens it represents are minted for its beneficiary.
@@ -310,6 +317,11 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     //*********************************************************************//
     // -------------------- private stored properties -------------------- //
     //*********************************************************************//
+
+    /// @notice Transient tracker for `toRemoteFee` ETH currently in flight during `toRemote`'s `_sendRoot` call.
+    /// @dev Excluded from `amountToAddToBalanceOf(NATIVE_TOKEN)` so a callback during bridge delivery or excess
+    /// transport refund cannot claim in-flight fee ETH into the project's terminal balance.
+    uint256 private transient _inFlightToRemoteFee;
 
     /// @notice Whether a peer chain already has an entry in `_peerChainIds`, so the enumerable set inserts each chain
     /// at most once.
@@ -422,24 +434,35 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         }
     }
 
-    /// @notice Claim retained failed-fee ETH.
-    /// @param beneficiary The address that should receive the retained ETH.
-    function claimRetainedToRemoteFee(address payable beneficiary) external override {
-        if (beneficiary == address(0)) revert JBSucker_ZeroBeneficiary({beneficiary: bytes32(0)});
-
-        address account = _msgSender();
+    /// @notice Pay a retained `toRemoteFee` to the fee project, crediting the account whose `toRemote` call it came
+    /// from.
+    /// @dev Permissionless. Calls the fee project's native terminal directly with no catch so the real revert reason
+    /// propagates and the fee stays retained. The fee is never refunded: whether the original pay succeeded can depend
+    /// on the gas the caller chose, so a refund would be a fee anyone can waive.
+    /// @param account The account whose retained fee to pay.
+    function payRetainedToRemoteFeeOf(address account) external override {
         uint256 amount = retainedToRemoteFeeOf[account];
         if (amount == 0) revert JBSucker_NoRetainedToRemoteFee(account);
 
         retainedToRemoteFeeOf[account] = 0;
         retainedToRemoteFeeBalance -= amount;
 
-        _sendNativeTo({beneficiary: beneficiary, amount: amount});
+        IJBTerminal feeTerminal = _primaryTerminalOf({forProjectId: FEE_PROJECT_ID, token: JBConstants.NATIVE_TOKEN});
+        if (address(feeTerminal) == address(0)) {
+            revert JBSucker_NoTerminalForToken({projectId: FEE_PROJECT_ID, token: JBConstants.NATIVE_TOKEN});
+        }
 
-        // State was cleared before sending ETH; the event is emitted after the transfer so failed sends do not log.
-        emit RetainedToRemoteFeeClaimed({
-            account: account, beneficiary: beneficiary, amount: amount, caller: _msgSender()
+        feeTerminal.pay{value: amount}({
+            projectId: FEE_PROJECT_ID,
+            token: JBConstants.NATIVE_TOKEN,
+            amount: amount,
+            beneficiary: account,
+            minReturnedTokens: 0,
+            memo: "",
+            metadata: ""
         });
+
+        emit RetainedToRemoteFeePaid({account: account, amount: amount, caller: _msgSender()});
     }
 
     /// @notice Claim retained failed transport-payment refund ETH.
@@ -829,32 +852,22 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         }
         uint256 transportPayment = msg.value - _toRemoteFee;
 
-        // Best-effort: if the terminal doesn't exist or the pay call reverts, proceed without fee.
-        // On failure, the fee ETH is retained as refundable caller credit instead of being added back to
-        // transportPayment, avoiding DoS on zero-cost bridges that revert on non-zero transportPayment.
-        IJBTerminal feeTerminal = _primaryTerminalOf({forProjectId: FEE_PROJECT_ID, token: JBConstants.NATIVE_TOKEN});
-        bool feePaid;
-        if (address(feeTerminal) != address(0) && _toRemoteFee != 0) {
-            try feeTerminal.pay{value: _toRemoteFee}({
-                projectId: FEE_PROJECT_ID,
-                token: JBConstants.NATIVE_TOKEN,
-                amount: _toRemoteFee,
-                beneficiary: _msgSender(),
-                minReturnedTokens: 0,
-                memo: "",
-                metadata: ""
-            }) returns (
-                uint256
-            ) {
-                feePaid = true;
-            } catch {
-                // Fee payment failed. Keep transportPayment unchanged and retain the fee for caller refund below.
+        // Send the merkle root to the remote chain BEFORE paying the fee so outbox state is drained before any
+        // external fee-project pay hook executes (preventing reentrant duplicate-root sends). Reserve `_toRemoteFee`
+        // in transient storage during `_sendRoot` so callbacks cannot count the in-flight fee toward
+        // `amountToAddToBalanceOf(NATIVE_TOKEN)`.
+        if (_toRemoteFee != 0) _inFlightToRemoteFee += _toRemoteFee;
+        _sendRoot({transportPayment: transportPayment, token: token, remoteToken: remoteToken});
+        if (_toRemoteFee != 0) {
+            _inFlightToRemoteFee -= _toRemoteFee;
+
+            // Best-effort: if the terminal doesn't exist or the pay call reverts, proceed and retain the fee for the
+            // fee project (see `payRetainedToRemoteFeeOf`) instead of adding it back to transportPayment, avoiding DoS
+            // on zero-cost bridges that revert on non-zero transportPayment.
+            if (!_payToRemoteFee({amount: _toRemoteFee, beneficiary: _msgSender()})) {
+                _retainToRemoteFee({account: _msgSender(), amount: _toRemoteFee});
             }
         }
-        if (!feePaid && _toRemoteFee != 0) _retainToRemoteFee({account: _msgSender(), amount: _toRemoteFee});
-
-        // Send the merkle root to the remote chain.
-        _sendRoot({transportPayment: transportPayment, token: token, remoteToken: remoteToken});
     }
 
     //*********************************************************************//
@@ -993,9 +1006,9 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         // bridged and cannot also be claimed into the project's local balance.
         uint256 amount = _balanceOf({token: token, addr: address(this)}) - _outboxOf[token].balance;
         if (token == JBConstants.NATIVE_TOKEN) {
-            // Native ETH can include caller refunds retained after failed fee payouts. Keep those credits reserved for
-            // their claimants before reporting any claimable project balance.
-            uint256 retainedFeeBalance = retainedToRemoteFeeBalance;
+            // Native ETH can include fees retained after failed fee payouts or currently in flight during `toRemote`.
+            // Keep those reserved for the fee project before reporting any claimable project balance.
+            uint256 retainedFeeBalance = retainedToRemoteFeeBalance + _inFlightToRemoteFee;
             if (amount <= retainedFeeBalance) return 0;
             amount -= retainedFeeBalance;
 
@@ -1442,13 +1455,28 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         assert(reclaimedAmount == _balanceOf({token: token, addr: address(this)}) - balanceBefore);
     }
 
-    /// @notice Retain a failed `toRemoteFee` payment for later caller refund.
-    /// @param account The account that can reclaim the retained fee.
+    /// @notice Retain a failed `toRemoteFee` payment until the fee project can take it.
+    /// @param account The account credited as the fee beneficiary when the retained fee is paid.
     /// @param amount The retained fee amount.
     function _retainToRemoteFee(address account, uint256 amount) internal {
         retainedToRemoteFeeOf[account] += amount;
         retainedToRemoteFeeBalance += amount;
         emit RetainedToRemoteFee({account: account, amount: amount, caller: _msgSender()});
+    }
+
+    /// @notice Pays a `toRemoteFee` to the fee project's native terminal.
+    /// @param amount The fee amount.
+    /// @param beneficiary The address credited as the fee beneficiary.
+    /// @return paid False if the fee project has no native terminal or its `pay` reverted.
+    function _payToRemoteFee(uint256 amount, address beneficiary) internal returns (bool paid) {
+        IJBTerminal feeTerminal = _primaryTerminalOf({forProjectId: FEE_PROJECT_ID, token: JBConstants.NATIVE_TOKEN});
+        if (address(feeTerminal) == address(0)) return false;
+
+        // A low-level call keeps the bytecode small: the directory only returns terminals with code.
+        // forge-lint: disable-next-line(unchecked-call)
+        (paid,) = address(feeTerminal).call{value: amount}(
+            abi.encodeCall(IJBTerminal.pay, (FEE_PROJECT_ID, JBConstants.NATIVE_TOKEN, amount, beneficiary, 0, "", ""))
+        );
     }
 
     /// @notice Retains a failed transport-payment refund as account-scoped native credit.
@@ -1786,21 +1814,13 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             revert JBSucker_LeafAlreadyExecuted({token: terminalToken, index: index});
         }
 
-        {
-            // We re-use the same `_executedFor` mapping but we use a different slot.
-            // We can not use the regular mapping, since this claim is done for tokens being sent from here to the pair.
-            // where the regular mapping is for tokens that were sent on the pair to here. Even though these may seem
-            // similar they are actually completely unrelated.
-            address emergencyExitAddress = address(bytes20(keccak256(abi.encode(terminalToken))));
-
-            // Make sure the leaf has not already been executed.
-            if (_executedFor[emergencyExitAddress].get(index)) {
-                revert JBSucker_LeafAlreadyExecuted({token: terminalToken, index: index});
-            }
-
-            // Register the leaf as executed to prevent double-spending.
-            _executedFor[emergencyExitAddress].set(index);
+        // Make sure the leaf has not already been emergency-exited.
+        if (_emergencyExitedFor[terminalToken].get(index)) {
+            revert JBSucker_LeafAlreadyExecuted({token: terminalToken, index: index});
         }
+
+        // Register the leaf as emergency-exited to prevent double-spending.
+        _emergencyExitedFor[terminalToken].set(index);
 
         // Calculate the root and compare it to the current outbox root.
         _validateBranchRoot({
