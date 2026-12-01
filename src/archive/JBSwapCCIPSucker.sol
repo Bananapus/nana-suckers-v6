@@ -602,6 +602,8 @@ contract JBSwapCCIPSucker is JBCCIPSucker, IUnlockCallback, IUniswapV3SwapCallba
     /// @param remoteToken The remote token configuration (including minGas).
     /// @param suckerMessage The merkle root message to send to the remote chain.
     /// @param messagingGasLimit The caller-supplied destination gas limit to request from CCIP.
+    /// @param refundRecipient The address to receive excess native transport-payment refunds (or `address(0)` to fall
+    /// back to `_msgSender()`).
     // forge-lint: disable-next-line(mixed-case-function)
     function _sendRootOverAMB(
         uint256 transportPayment,
@@ -610,7 +612,8 @@ contract JBSwapCCIPSucker is JBCCIPSucker, IUnlockCallback, IUniswapV3SwapCallba
         uint256 amount,
         JBRemoteToken memory remoteToken,
         JBMessageRoot memory suckerMessage,
-        uint256 messagingGasLimit
+        uint256 messagingGasLimit,
+        address refundRecipient
     )
         internal
         override
@@ -652,6 +655,9 @@ contract JBSwapCCIPSucker is JBCCIPSucker, IUnlockCallback, IUniswapV3SwapCallba
         }
 
         {
+            address sender = _msgSender();
+            address effectiveRefundRecipient = refundRecipient == address(0) ? sender : refundRecipient;
+
             // Determine fee payment mode: native ETH or LINK token.
             address feeToken = transportPayment == 0 ? CCIPHelper.linkOfChain(block.chainid) : address(0);
 
@@ -661,16 +667,18 @@ contract JBSwapCCIPSucker is JBCCIPSucker, IUnlockCallback, IUniswapV3SwapCallba
                 peerAddress: _toAddress(peer()),
                 transportPayment: transportPayment,
                 feeToken: feeToken,
-                feeTokenPayer: feeToken != address(0) ? _msgSender() : address(0),
+                feeTokenPayer: feeToken != address(0) ? sender : address(0),
                 gasLimit: messagingGasLimit + remoteToken.minGas,
                 encodedPayload: encodedPayload,
                 tokenAmounts: tokenAmounts,
-                refundRecipient: _msgSender()
+                refundRecipient: effectiveRefundRecipient
             });
 
             if (refundFailed) {
-                _retainTransportPaymentRefund({account: _msgSender(), amount: refundAmount});
-                emit TransportPaymentRefundFailed({recipient: _msgSender(), amount: refundAmount, caller: _msgSender()});
+                _retainTransportPaymentRefund({account: effectiveRefundRecipient, amount: refundAmount});
+                emit TransportPaymentRefundFailed({
+                    recipient: effectiveRefundRecipient, amount: refundAmount, caller: sender
+                });
             }
         }
     }

@@ -85,6 +85,12 @@ interface IJBSuckerExtended is IJBSucker {
     /// @param account The account whose retained fee to pay.
     function payRetainedToRemoteFeeOf(address account) external;
 
+    /// @notice Pay a retained `toRemoteFee` to the fee project, redirecting the fee project's tokens to
+    /// `newBeneficiary`. Only callable by `account`.
+    /// @param account The account whose retained fee to pay.
+    /// @param newBeneficiary The address to credit as the fee beneficiary instead of `account`.
+    function payRetainedToRemoteFeeOf(address account, address newBeneficiary) external;
+
     /// @notice Claim retained failed transport-payment refund ETH.
     /// @param beneficiary The address that should receive the retained ETH.
     function claimRetainedTransportPaymentRefund(address payable beneficiary) external;
