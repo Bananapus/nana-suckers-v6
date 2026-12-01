@@ -29,6 +29,12 @@ interface IJBSuckerRegistry {
     /// @param caller The address that triggered the deployment.
     event SuckerDeployedFor(uint256 projectId, address sucker, JBSuckerDeployerConfig configuration, address caller);
 
+    /// @notice Emitted when a deprecated sucker is archived and excluded from cross-chain accounting views.
+    /// @param projectId The ID of the project.
+    /// @param sucker The address of the archived sucker.
+    /// @param caller The address that archived the sucker.
+    event SuckerArchived(uint256 projectId, address sucker, address caller);
+
     /// @notice Emitted when a deprecated sucker is removed from a project.
     /// @param projectId The ID of the project.
     /// @param sucker The address of the deprecated sucker.
@@ -205,6 +211,12 @@ interface IJBSuckerRegistry {
         bytes32[] calldata remoteTokens
     )
         external;
+
+    /// @notice Archive a previously deprecated sucker so it is excluded from cross-chain accounting reads while
+    /// retaining mint permission (`isSuckerOf` stays true) for pending claims.
+    /// @param projectId The ID of the project.
+    /// @param sucker The address of the deprecated sucker to archive.
+    function archiveDeprecatedSucker(uint256 projectId, address sucker) external;
 
     /// @notice Deploy one or more suckers for the specified project.
     /// @dev This call also applies each configuration's token mappings on the deployed suckers. `DEPLOY_SUCKERS`
