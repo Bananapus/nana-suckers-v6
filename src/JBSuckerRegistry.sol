@@ -51,6 +51,9 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
     /// @notice Thrown when a sucker is being removed from active listings but is not deprecated.
     error JBSuckerRegistry_SuckerIsNotDeprecated(address sucker, JBSuckerState suckerState);
 
+    /// @notice Thrown when archiving a sucker that is not currently in the registry's deprecated state.
+    error JBSuckerRegistry_SuckerNotDeprecated(uint256 projectId, address sucker);
+
     /// @notice Thrown when token mapping arrays have different lengths.
     error JBSuckerRegistry_TokenMappingLengthMismatch(
         uint256 localTokenCount, uint256 remoteChainIdCount, uint256 remoteTokenCount
@@ -83,6 +86,10 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
     /// @notice A constant indicating that this sucker was deprecated and removed from active listings,
     /// but still retains mint permission so pending claims can be fulfilled.
     uint256 internal constant _SUCKER_DEPRECATED = 2;
+
+    /// @notice A constant indicating that this deprecated sucker was archived and excluded from aggregate accounting
+    /// reads (e.g. if it permanently reverts), while still retaining mint permission for pending claims.
+    uint256 internal constant _SUCKER_ARCHIVED = 3;
 
     //*********************************************************************//
     // --------------- public immutable stored properties ---------------- //
@@ -174,7 +181,7 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
     /// @return flag A flag indicating if the sucker belongs to the project, and was deployed through this registry.
     function isSuckerOf(uint256 projectId, address addr) external view override returns (bool) {
         (bool exists, uint256 val) = _suckersOf[projectId].tryGet(addr);
-        return exists && (val == _SUCKER_EXISTS || val == _SUCKER_DEPRECATED);
+        return exists && (val == _SUCKER_EXISTS || val == _SUCKER_DEPRECATED || val == _SUCKER_ARCHIVED);
     }
 
     /// @notice The freshest accounting record per source chain that a project's suckers hold, for re-gossiping to a
@@ -198,8 +205,8 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
     {
         address[] memory allSuckers = _suckersOf[projectId].keys();
 
-        // Bound the distinct-chain scratch by the total records across the project's suckers.
-        (, uint256 totalChains) = _peerChainIdsBySucker(allSuckers);
+        // Bound the distinct-chain scratch by the total records across the project's non-archived suckers.
+        (, uint256 totalChains) = _peerChainIdsBySucker({projectId: projectId, allSuckers: allSuckers});
         PeerAccountScratch memory scratch = PeerAccountScratch({
             chainIds: new uint256[](totalChains),
             records: new JBChainAccounting[](totalChains),
@@ -245,8 +252,10 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
     function remoteTotalSupplyOf(uint256 projectId) external view override returns (uint256 totalSupply) {
         address[] memory allSuckers = _suckersOf[projectId].keys();
 
-        // Gather each sucker's known peer chains once, and size the per-chain dedup scratch by the total across them.
-        (uint256[][] memory chainIdsBySucker, uint256 totalChains) = _peerChainIdsBySucker(allSuckers);
+        // Gather each non-archived sucker's known peer chains once, and size the per-chain dedup scratch by the total
+        // across them.
+        (uint256[][] memory chainIdsBySucker, uint256 totalChains) =
+            _peerChainIdsBySucker({projectId: projectId, allSuckers: allSuckers});
         PeerValueScratch memory scratch = _peerValueScratch(totalChains);
 
         uint256 len = allSuckers.length;
@@ -436,16 +445,13 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
     function _accrueChainValues(
         PeerValueScratch memory scratch,
         address sucker,
+        uint256[] memory chainIds,
         bool isActive,
         RemoteValueParams memory params
     )
         internal
         view
     {
-        // Aggregate over direct peer chains and gossiped virtual chains so the result reflects every chain the project
-        // knows, not only its direct bridges.
-        uint256[] memory chainIds = IJBSucker(sucker).peerChainIds(true);
-
         uint256 numChains = chainIds.length;
         for (uint256 c; c < numChains;) {
             (bool ok, JBPeerChainValue memory value) = _remoteValueOf({
@@ -490,8 +496,10 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
     {
         address[] memory allSuckers = _suckersOf[projectId].keys();
 
-        // Size the per-chain dedup scratch by the total records across the project's suckers.
-        (, uint256 totalChains) = _peerChainIdsBySucker(allSuckers);
+        // Gather each non-archived sucker's known peer chains once, and size the per-chain dedup scratch by the total
+        // across them.
+        (uint256[][] memory chainIdsBySucker, uint256 totalChains) =
+            _peerChainIdsBySucker({projectId: projectId, allSuckers: allSuckers});
         PeerValueScratch memory scratch = _peerValueScratch(totalChains);
         RemoteValueParams memory params =
             RemoteValueParams({projectId: projectId, currency: currency, decimals: decimals, surplus: surplus});
@@ -499,10 +507,14 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
         uint256 len = allSuckers.length;
         for (uint256 i; i < len;) {
             (, uint256 val) = _suckersOf[projectId].tryGet(allSuckers[i]);
-            // Include both active and deprecated suckers in aggregate economic views.
+            // Include active and deprecated suckers in aggregate economic views; archived suckers are excluded.
             if (val == _SUCKER_EXISTS || val == _SUCKER_DEPRECATED) {
                 _accrueChainValues({
-                    scratch: scratch, sucker: allSuckers[i], isActive: val == _SUCKER_EXISTS, params: params
+                    scratch: scratch,
+                    sucker: allSuckers[i],
+                    chainIds: chainIdsBySucker[i],
+                    isActive: val == _SUCKER_EXISTS,
+                    params: params
                 });
             }
             unchecked {
@@ -573,16 +585,19 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
         if (chainId == 0) revert JBSuckerRegistry_ZeroPeerChainId({sucker: address(sucker)});
     }
 
-    /// @notice Gathers each sucker's known peer chains and the total across them, to size per-chain aggregation
-    /// scratch.
+    /// @notice Gathers each non-archived sucker's known peer chains and the total across them, to size per-chain
+    /// aggregation scratch.
     /// @dev Each sucker holds a record per source chain it has heard about, so the distinct-chain count can exceed the
-    /// sucker count. A sucker that reverts contributes no chains. The gathered arrays are reused by the caller's
-    /// per-chain loop so `peerChainIds()` is read once per sucker.
-    /// @param allSuckers The project's suckers (active and deprecated).
-    /// @return chainIdsBySucker Each sucker's peer chain IDs, parallel to `allSuckers`; empty for a sucker that
-    /// reverts.
+    /// sucker count. Archived suckers are skipped so a permanently reverting deprecated sucker can be isolated. The
+    /// gathered arrays are reused by the caller's per-chain loop so `peerChainIds()` is read once per sucker.
+    /// @param projectId The ID of the project.
+    /// @param allSuckers The project's registered suckers.
+    /// @return chainIdsBySucker Each non-archived sucker's peer chain IDs, parallel to `allSuckers`.
     /// @return totalChains The total number of (sucker, chain) entries, the upper bound on distinct peer chains.
-    function _peerChainIdsBySucker(address[] memory allSuckers)
+    function _peerChainIdsBySucker(
+        uint256 projectId,
+        address[] memory allSuckers
+    )
         internal
         view
         returns (uint256[][] memory chainIdsBySucker, uint256 totalChains)
@@ -590,9 +605,12 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
         uint256 len = allSuckers.length;
         chainIdsBySucker = new uint256[][](len);
         for (uint256 i; i < len;) {
-            // The full set — directly-connected plus gossiped (virtual) chains — drives cross-chain aggregation.
-            chainIdsBySucker[i] = IJBSucker(allSuckers[i]).peerChainIds(true);
-            totalChains += chainIdsBySucker[i].length;
+            (, uint256 val) = _suckersOf[projectId].tryGet(allSuckers[i]);
+            if (val == _SUCKER_EXISTS || val == _SUCKER_DEPRECATED) {
+                // The full set — directly-connected plus gossiped (virtual) chains — drives cross-chain aggregation.
+                chainIdsBySucker[i] = IJBSucker(allSuckers[i]).peerChainIds(true);
+                totalChains += chainIdsBySucker[i].length;
+            }
             unchecked {
                 ++i;
             }
@@ -873,14 +891,20 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
         // when a project has not configured a price feed.
         if (converted == 0 || fromCurrency == toCurrency) return (true, converted);
 
-        // Cross-currency valuation needs a feed. A missing feed (project or default) or a zero price makes the caller
-        // drop this (sucker, chain) record rather than mix priced and unpriced contexts: both are return values. A feed
+        // Cross-currency valuation needs a feed. Check all four buckets `JBPrices.pricePerUnitOf` consults (project
+        // direct, project inverse, default direct, default inverse) so inverse-only feeds are never dropped. A missing
+        // feed makes the caller drop this (sucker, chain) record rather than mix priced and unpriced contexts. A feed
         // that reverts reverts the aggregate, since a success flag that depends on the gas the caller chose must not
         // decide what a cash out or loan is worth.
         if (
             PRICES.priceFeedCountFor({projectId: projectId, pricingCurrency: fromCurrency, unitCurrency: toCurrency})
                     == 0
+                && PRICES.priceFeedCountFor({
+                    projectId: projectId, pricingCurrency: toCurrency, unitCurrency: fromCurrency
+                }) == 0
                 && PRICES.priceFeedCountFor({projectId: 0, pricingCurrency: fromCurrency, unitCurrency: toCurrency})
+                    == 0
+                && PRICES.priceFeedCountFor({projectId: 0, pricingCurrency: toCurrency, unitCurrency: fromCurrency})
                     == 0
         ) {
             return (false, 0);
@@ -1094,6 +1118,28 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
         // Mark the sucker as deprecated (retains mint permission, excluded from active listings).
         _suckersOf[projectId].set({key: address(sucker), value: _SUCKER_DEPRECATED});
         emit SuckerDeprecated({projectId: projectId, sucker: address(sucker), caller: _msgSender()});
+    }
+
+    /// @notice Archive a previously deprecated sucker so it is excluded from cross-chain accounting views while
+    /// retaining mint permission (`isSuckerOf` stays true) for pending claims.
+    /// @dev Only callable by the project owner or an operator with `SET_SUCKER_DEPRECATION` permission. Lets a project
+    /// recover if a deprecated sucker starts permanently reverting on accounting reads.
+    /// @param projectId The ID of the project.
+    /// @param sucker The address of the deprecated sucker to archive.
+    function archiveDeprecatedSucker(uint256 projectId, address sucker) public override {
+        _requirePermissionFrom({
+            account: PROJECTS.ownerOf(projectId),
+            projectId: projectId,
+            permissionId: JBPermissionIds.SET_SUCKER_DEPRECATION
+        });
+
+        (bool belongsToProject, uint256 val) = _suckersOf[projectId].tryGet(sucker);
+        if (!belongsToProject || val != _SUCKER_DEPRECATED) {
+            revert JBSuckerRegistry_SuckerNotDeprecated({projectId: projectId, sucker: sucker});
+        }
+
+        _suckersOf[projectId].set({key: sucker, value: _SUCKER_ARCHIVED});
+        emit SuckerArchived({projectId: projectId, sucker: sucker, caller: _msgSender()});
     }
 
     /// @notice Removes a sucker deployer from the allowlist.
