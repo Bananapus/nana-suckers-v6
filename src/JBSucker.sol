@@ -825,9 +825,11 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             revert JBSucker_TokenHasInvalidEmergencyHatchState({token: token});
         }
 
-        // Revert if nothing has changed since the last toRemote() call.
+        // Revert if nothing has been prepared in the outbox yet. When entries exist (`outbox.tree.count != 0`), allow
+        // re-sending the current root even when `outbox.balance == 0 && outbox.tree.count == outbox.numberOfClaimsSent`
+        // so anyone can recover an expired Arbitrum L1-to-L2 retryable ticket without waiting for a new `prepare()`.
         JBOutboxTree storage outbox = _outboxOf[token];
-        if (outbox.balance == 0 && outbox.tree.count == outbox.numberOfClaimsSent) {
+        if (outbox.tree.count == 0) {
             revert JBSucker_NothingToSend({
                 token: token,
                 outboxBalance: outbox.balance,
@@ -1136,9 +1138,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// @param map The local and remote terminal token addresses to map, and minimum amount/gas limits for bridging
     /// them.
     function mapToken(JBTokenMapping calldata map, uint256 messagingGasLimit) public payable override {
-        uint256 transportPaymentSpent = _mapToken({
-            map: map, transportPaymentValue: msg.value, messagingGasLimit: messagingGasLimit
-        });
+        uint256 transportPaymentSpent =
+            _mapToken({map: map, transportPaymentValue: msg.value, messagingGasLimit: messagingGasLimit});
         if (msg.value > transportPaymentSpent) {
             _sendNativeTo({beneficiary: payable(_msgSender()), amount: msg.value - transportPaymentSpent});
         }
