@@ -118,13 +118,15 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
 
     /// @notice Helper to create the retryable ticket, avoiding stack-too-deep.
     /// @param gasLimit The destination L2 gas to provision, scaled to the message's gossip bundle.
+    /// @param refundRecipient The L2 address to receive excess fee refunds (defaults to `_msgSender()` when zero).
     function _createRetryableTicket(
         uint256 callTransportCost,
         uint256 nativeValue,
         uint256 maxSubmissionCost,
         uint256 maxFeePerGas,
         uint256 gasLimit,
-        bytes memory data
+        bytes memory data,
+        address refundRecipient
     )
         internal
     {
@@ -133,7 +135,7 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
             to: peerAddress,
             l2CallValue: nativeValue,
             maxSubmissionCost: maxSubmissionCost,
-            excessFeeRefundAddress: _msgSender(),
+            excessFeeRefundAddress: refundRecipient == address(0) ? _msgSender() : refundRecipient,
             callValueRefundAddress: peerAddress,
             gasLimit: gasLimit,
             maxFeePerGas: maxFeePerGas,
@@ -169,7 +171,8 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
                 amount: 0,
                 data: data,
                 remoteToken: remoteToken,
-                gasLimit: messagingGasLimit
+                gasLimit: messagingGasLimit,
+                refundRecipient: _msgSender()
             });
         } else {
             // L2→L1 via ArbSys is free and takes no destination gas limit (L1 execution gas is supplied at outbox
@@ -194,7 +197,7 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
         JBRemoteToken memory remoteToken,
         JBMessageRoot memory message,
         uint256 messagingGasLimit,
-        address
+        address refundRecipient
     )
         internal
         override
@@ -212,7 +215,8 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
                 amount: amount,
                 data: data,
                 remoteToken: remoteToken,
-                gasLimit: messagingGasLimit
+                gasLimit: messagingGasLimit,
+                refundRecipient: refundRecipient
             });
         } else {
             // L2→L1 via ArbSys is free and takes no destination gas limit (L1 execution gas is supplied at outbox
@@ -278,82 +282,46 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
     /// @param amount The amount of tokens to bridge.
     /// @param data The calldata to send to the remote chain. This calls `JBSucker.fromRemote` on the remote peer.
     /// @param gasLimit The destination L2 gas to provision, scaled to the message's gossip bundle.
+    /// @param refundRecipient The L2 address to receive excess transport fee refunds (defaults to `_msgSender()` when
+    /// zero).
     function _toL2(
         address token,
         uint256 transportPayment,
         uint256 amount,
         bytes memory data,
         JBRemoteToken memory remoteToken,
-        uint256 gasLimit
+        uint256 gasLimit,
+        address refundRecipient
     )
         internal
     {
         if (gasLimit == 0) revert JBSucker_ZeroMessagingGasLimit();
 
+        if (refundRecipient == address(0)) refundRecipient = _msgSender();
         uint256 nativeValue;
-        uint256 maxFeePerGas = block.basefee;
         uint256 callTransportCost;
         uint256 maxSubmissionCost;
 
         {
             maxSubmissionCost =
-                ARBINBOX.calculateRetryableSubmissionFee({dataLength: data.length, baseFee: maxFeePerGas});
+                ARBINBOX.calculateRetryableSubmissionFee({dataLength: data.length, baseFee: block.basefee});
 
             // Tracks the cost for the call to the remote peer. Scaled to the bundle so a larger mesh's accounting
             // store does not run out of gas on the destination.
-            callTransportCost = maxSubmissionCost + (gasLimit * maxFeePerGas);
+            callTransportCost = maxSubmissionCost + (gasLimit * block.basefee);
         }
 
         // If the token is an ERC-20, bridge it to the peer.
         // If the amount is `0` then we do not need to bridge any ERC20.
         if (token != JBConstants.NATIVE_TOKEN && amount != 0) {
-            address gateway;
-            uint256 tokenTransportCost;
-            uint256 maxSubmissionCostERC20;
-            {
-                // Get the exact calldata length the gateway will create for the retryable ticket.
-                // The Arbitrum Inbox validates maxSubmissionCost against this actual payload, not the user data.
-                gateway = GATEWAYROUTER.getGateway(token);
-                uint256 outboundCalldataLength =
-                    IL1ArbitrumGateway(gateway)
-                .getOutboundCalldata({
-                    token: token, from: address(this), to: _peerAddress(), amount: amount, data: bytes("")
-                }).length;
-                maxSubmissionCostERC20 = ARBINBOX.calculateRetryableSubmissionFee({
-                    dataLength: outboundCalldataLength, baseFee: maxFeePerGas
-                });
-                tokenTransportCost = maxSubmissionCostERC20 + (remoteToken.minGas * maxFeePerGas);
-            }
-
-            // Ensure we bridge enough for gas costs on L2 side
-            if (transportPayment < callTransportCost + tokenTransportCost) {
-                revert JBArbitrumSucker_NotEnoughGas({
-                    payment: transportPayment, cost: callTransportCost + tokenTransportCost
-                });
-            }
-
-            {
-                // The amount of left over transportPayment will be split over the two calls.
-                uint256 transportPaymentRemainder = (transportPayment - callTransportCost - tokenTransportCost) / 2;
-                tokenTransportCost += transportPaymentRemainder;
-                callTransportCost += transportPaymentRemainder;
-            }
-
-            // Approve the tokens to be bridged.
-            _approveGateway({approvalToken: token, gatewayLookupToken: token, amount: amount});
-
-            // Perform the ERC-20 bridge transfer. Convert bytes32 peer to address at the Arbitrum bridge API boundary.
-            IArbL1GatewayRouter(address(GATEWAYROUTER)).outboundTransferCustomRefund{value: tokenTransportCost}({
+            callTransportCost = _bridgeERC20ToL2({
                 token: token,
-                refundTo: _msgSender(),
-                to: _peerAddress(),
                 amount: amount,
-                maxGas: remoteToken.minGas,
-                gasPriceBid: maxFeePerGas,
-                data: bytes(abi.encode(maxSubmissionCostERC20, bytes("")))
+                minGas: remoteToken.minGas,
+                transportPayment: transportPayment,
+                callTransportCost: callTransportCost,
+                refundRecipient: refundRecipient
             });
-
-            SafeERC20.forceApprove({token: IERC20(token), spender: gateway, value: 0});
         } else {
             // Ensure we bridge enough for gas costs on L2 side
             if (transportPayment < callTransportCost) {
@@ -377,10 +345,72 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
             callTransportCost: callTransportCost,
             nativeValue: nativeValue,
             maxSubmissionCost: maxSubmissionCost,
-            maxFeePerGas: maxFeePerGas,
+            maxFeePerGas: block.basefee,
             gasLimit: gasLimit,
-            data: data
+            data: data,
+            refundRecipient: refundRecipient
         });
+    }
+
+    /// @notice Bridges an ERC-20 from L1 to L2 via the Arbitrum gateway router and splits excess transport payment
+    /// evenly between the token ticket and the root message ticket.
+    /// @param token The L1 ERC-20 token to bridge.
+    /// @param amount The amount of tokens to bridge.
+    /// @param minGas The minimum L2 gas limit for the ERC-20 retryable ticket.
+    /// @param transportPayment The total ETH supplied by the caller for both retryable tickets.
+    /// @param callTransportCost The base transport cost required for the root message ticket.
+    /// @param refundRecipient The L2 address to receive excess transport fee refunds.
+    /// @return updatedCallTransportCost The root message transport cost including its share of any excess payment.
+    function _bridgeERC20ToL2(
+        address token,
+        uint256 amount,
+        uint256 minGas,
+        uint256 transportPayment,
+        uint256 callTransportCost,
+        address refundRecipient
+    )
+        private
+        returns (uint256 updatedCallTransportCost)
+    {
+        // Get the exact calldata length the gateway will create for the retryable ticket.
+        // The Arbitrum Inbox validates maxSubmissionCost against this actual payload, not the user data.
+        address gateway = GATEWAYROUTER.getGateway(token);
+        uint256 outboundCalldataLength =
+            IL1ArbitrumGateway(gateway)
+        .getOutboundCalldata({
+            token: token, from: address(this), to: _peerAddress(), amount: amount, data: bytes("")
+        }).length;
+        uint256 maxSubmissionCostERC20 =
+            ARBINBOX.calculateRetryableSubmissionFee({dataLength: outboundCalldataLength, baseFee: block.basefee});
+        uint256 tokenTransportCost = maxSubmissionCostERC20 + (minGas * block.basefee);
+
+        // Ensure we bridge enough for gas costs on L2 side
+        if (transportPayment < callTransportCost + tokenTransportCost) {
+            revert JBArbitrumSucker_NotEnoughGas({
+                payment: transportPayment, cost: callTransportCost + tokenTransportCost
+            });
+        }
+
+        // The amount of left over transportPayment will be split over the two calls.
+        uint256 transportPaymentRemainder = (transportPayment - callTransportCost - tokenTransportCost) / 2;
+        tokenTransportCost += transportPaymentRemainder;
+        updatedCallTransportCost = callTransportCost + transportPaymentRemainder;
+
+        // Approve the tokens to be bridged.
+        _approveGateway({approvalToken: token, gatewayLookupToken: token, amount: amount});
+
+        // Perform the ERC-20 bridge transfer. Convert bytes32 peer to address at the Arbitrum bridge API boundary.
+        IArbL1GatewayRouter(address(GATEWAYROUTER)).outboundTransferCustomRefund{value: tokenTransportCost}({
+            token: token,
+            refundTo: refundRecipient,
+            to: _peerAddress(),
+            amount: amount,
+            maxGas: minGas,
+            gasPriceBid: block.basefee,
+            data: bytes(abi.encode(maxSubmissionCostERC20, bytes("")))
+        });
+
+        SafeERC20.forceApprove({token: IERC20(token), spender: gateway, value: 0});
     }
 
     //*********************************************************************//
