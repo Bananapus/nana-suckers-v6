@@ -607,7 +607,8 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
         for (uint256 i; i < len;) {
             (, uint256 val) = _suckersOf[projectId].tryGet(allSuckers[i]);
             if (val == _SUCKER_EXISTS || val == _SUCKER_DEPRECATED) {
-                // The full set — directly-connected plus gossiped (virtual) chains — drives cross-chain aggregation.
+                // The full set — directly-connected plus gossiped (virtual) chains — drives cross-chain
+                // aggregation.
                 chainIdsBySucker[i] = IJBSucker(allSuckers[i]).peerChainIds(true);
                 totalChains += chainIdsBySucker[i].length;
             }
@@ -900,8 +901,8 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
             PRICES.priceFeedCountFor({projectId: projectId, pricingCurrency: fromCurrency, unitCurrency: toCurrency})
                     == 0
                 && PRICES.priceFeedCountFor({
-                    projectId: projectId, pricingCurrency: toCurrency, unitCurrency: fromCurrency
-                }) == 0
+                        projectId: projectId, pricingCurrency: toCurrency, unitCurrency: fromCurrency
+                    }) == 0
                 && PRICES.priceFeedCountFor({projectId: 0, pricingCurrency: fromCurrency, unitCurrency: toCurrency})
                     == 0
                 && PRICES.priceFeedCountFor({projectId: 0, pricingCurrency: toCurrency, unitCurrency: fromCurrency})
@@ -1122,17 +1123,12 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
 
     /// @notice Archive a previously deprecated sucker so it is excluded from cross-chain accounting views while
     /// retaining mint permission (`isSuckerOf` stays true) for pending claims.
-    /// @dev Only callable by the project owner or an operator with `SET_SUCKER_DEPRECATION` permission. Lets a project
-    /// recover if a deprecated sucker starts permanently reverting on accounting reads.
+    /// @dev Only callable by this contract's owner (protocol governance). Restricting to `onlyOwner` prevents a project
+    /// operator from dropping live remote supply from global cash-out accounting while still permitting recovery if a
+    /// deprecated sucker permanently reverts on accounting reads.
     /// @param projectId The ID of the project.
     /// @param sucker The address of the deprecated sucker to archive.
-    function archiveDeprecatedSucker(uint256 projectId, address sucker) public override {
-        _requirePermissionFrom({
-            account: PROJECTS.ownerOf(projectId),
-            projectId: projectId,
-            permissionId: JBPermissionIds.SET_SUCKER_DEPRECATION
-        });
-
+    function archiveDeprecatedSucker(uint256 projectId, address sucker) public override onlyOwner {
         (bool belongsToProject, uint256 val) = _suckersOf[projectId].tryGet(sucker);
         if (!belongsToProject || val != _SUCKER_DEPRECATED) {
             revert JBSuckerRegistry_SuckerNotDeprecated({projectId: projectId, sucker: sucker});
