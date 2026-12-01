@@ -273,25 +273,34 @@ contract JBCCIPSucker is JBSucker, IAny2EVMMessageReceiver {
             transportPayment: transportPayment,
             gasLimit: messagingGasLimit,
             encodedPayload: abi.encode(_CCIP_MSG_TYPE_ACCOUNTING, abi.encode(snapshot)),
-            tokenAmounts: new Client.EVMTokenAmount[](0)
+            tokenAmounts: new Client.EVMTokenAmount[](0),
+            refundRecipient: address(0)
         });
     }
 
-    /// @notice Sends a CCIP message and records failed native-fee refunds as caller credit.
+    /// @notice Sends a CCIP message and records failed native-fee refunds as recipient credit.
     /// @param transportPayment The amount of `msg.value` available to pay native CCIP fees.
     /// @param gasLimit The destination gas limit to ask CCIP to provide.
     /// @param encodedPayload The typed CCIP payload to send to the peer sucker.
     /// @param tokenAmounts The token amounts to bridge with the message.
+    /// @param refundRecipient The address to receive excess native transport-payment refunds (or `address(0)` to fall
+    /// back to `_msgSender()`).
     function _sendCcipMessage(
         uint256 transportPayment,
         uint256 gasLimit,
         bytes memory encodedPayload,
-        Client.EVMTokenAmount[] memory tokenAmounts
+        Client.EVMTokenAmount[] memory tokenAmounts,
+        address refundRecipient
     )
         internal
     {
-        // Cache the caller so refund accounting and LINK fee pulls are charged to the same account.
+        // Cache the caller for LINK fee pulls and event attribution.
         address sender = _msgSender();
+
+        // Route excess native transport refunds to `refundRecipient` (e.g. `toRemote`'s `feeBeneficiary`) when set,
+        // falling back to `_msgSender()`. This prevents ETH from being stranded on integrators without `receive()`
+        // or claim forwarding.
+        address effectiveRefundRecipient = refundRecipient == address(0) ? sender : refundRecipient;
 
         // Determine fee payment mode: native ETH or LINK token.
         // When transportPayment == 0, we pay in LINK pulled from the caller via transferFrom.
@@ -310,13 +319,13 @@ contract JBCCIPSucker is JBSucker, IAny2EVMMessageReceiver {
             gasLimit: gasLimit,
             encodedPayload: encodedPayload,
             tokenAmounts: tokenAmounts,
-            refundRecipient: sender
+            refundRecipient: effectiveRefundRecipient
         });
 
-        // Retain failed refunds as caller credit instead of leaving them project-addable or stranded.
+        // Retain failed refunds as recipient credit instead of leaving them project-addable or stranded.
         if (refundFailed) {
-            _retainTransportPaymentRefund({account: sender, amount: refundAmount});
-            emit TransportPaymentRefundFailed({recipient: sender, amount: refundAmount, caller: sender});
+            _retainTransportPaymentRefund({account: effectiveRefundRecipient, amount: refundAmount});
+            emit TransportPaymentRefundFailed({recipient: effectiveRefundRecipient, amount: refundAmount, caller: sender});
         }
     }
 
@@ -332,6 +341,8 @@ contract JBCCIPSucker is JBSucker, IAny2EVMMessageReceiver {
     /// @param remoteToken Information about the remote token to bridge to.
     /// @param suckerMessage The message root to send to the remote peer.
     /// @param messagingGasLimit The caller-supplied destination gas limit to request from CCIP.
+    /// @param refundRecipient The address to receive excess native transport-payment refunds (or `address(0)` to fall
+    /// back to `_msgSender()`).
     // forge-lint: disable-next-line(mixed-case-function)
     function _sendRootOverAMB(
         uint256 transportPayment,
@@ -340,7 +351,8 @@ contract JBCCIPSucker is JBSucker, IAny2EVMMessageReceiver {
         uint256 amount,
         JBRemoteToken memory remoteToken,
         JBMessageRoot memory suckerMessage,
-        uint256 messagingGasLimit
+        uint256 messagingGasLimit,
+        address refundRecipient
     )
         internal
         virtual
@@ -367,7 +379,8 @@ contract JBCCIPSucker is JBSucker, IAny2EVMMessageReceiver {
             transportPayment: transportPayment,
             gasLimit: gasLimit,
             encodedPayload: abi.encode(_CCIP_MSG_TYPE_ROOT, abi.encode(suckerMessage)),
-            tokenAmounts: tokenAmounts
+            tokenAmounts: tokenAmounts,
+            refundRecipient: refundRecipient
         });
     }
 

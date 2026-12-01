@@ -76,6 +76,9 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// for cross-VM compatibility.
     error JBSucker_AmountExceedsUint128(uint256 amount);
 
+    /// @notice Thrown when a caller attempts to redirect a retained `toRemoteFee` belonging to another account.
+    error JBSucker_CallerNotAccount(address caller, address account);
+
     /// @notice Thrown when an outbound action is attempted while the sucker is deprecated (or no longer accepting
     /// sends).
     error JBSucker_Deprecated(JBSuckerState state);
@@ -421,35 +424,26 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         }
     }
 
-    /// @notice Pay a retained `toRemoteFee` to the fee project, crediting the account whose `toRemote` call it came
-    /// from.
+    /// @notice Pay a retained `toRemoteFee` to the fee project, crediting `account` as the fee beneficiary.
     /// @dev Permissionless. Calls the fee project's native terminal directly with no catch so the real revert reason
     /// propagates and the fee stays retained. The fee is never refunded: whether the original pay succeeded can depend
     /// on the gas the caller chose, so a refund would be a fee anyone can waive.
     /// @param account The account whose retained fee to pay.
     function payRetainedToRemoteFeeOf(address account) external override {
-        uint256 amount = retainedToRemoteFeeOf[account];
-        if (amount == 0) revert JBSucker_NoRetainedToRemoteFee(account);
+        _payRetainedToRemoteFee({account: account, beneficiary: account});
+    }
 
-        retainedToRemoteFeeOf[account] = 0;
-        retainedToRemoteFeeBalance -= amount;
+    /// @notice Pay a retained `toRemoteFee` to the fee project, redirecting the fee project's tokens to
+    /// `newBeneficiary`.
+    /// @dev Only callable by `account` itself. Provides a recovery path when `account` permanently reverts inside
+    /// `feeTerminal.pay` without letting third parties redirect another account's fee tokens.
+    /// @param account The account whose retained fee to pay.
+    /// @param newBeneficiary The address to credit as the fee beneficiary instead of `account`.
+    function payRetainedToRemoteFeeOf(address account, address newBeneficiary) external override {
+        if (_msgSender() != account) revert JBSucker_CallerNotAccount({caller: _msgSender(), account: account});
+        if (newBeneficiary == address(0)) revert JBSucker_ZeroBeneficiary({beneficiary: bytes32(0)});
 
-        IJBTerminal feeTerminal = _primaryTerminalOf({forProjectId: FEE_PROJECT_ID, token: JBConstants.NATIVE_TOKEN});
-        if (address(feeTerminal) == address(0)) {
-            revert JBSucker_NoTerminalForToken({projectId: FEE_PROJECT_ID, token: JBConstants.NATIVE_TOKEN});
-        }
-
-        feeTerminal.pay{value: amount}({
-            projectId: FEE_PROJECT_ID,
-            token: JBConstants.NATIVE_TOKEN,
-            amount: amount,
-            beneficiary: account,
-            minReturnedTokens: 0,
-            memo: "",
-            metadata: ""
-        });
-
-        emit RetainedToRemoteFeePaid({account: account, amount: amount, caller: _msgSender()});
+        _payRetainedToRemoteFee({account: account, beneficiary: newBeneficiary});
     }
 
     /// @notice Claim retained failed transport-payment refund ETH.
@@ -817,7 +811,14 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// `transportPayment = msg.value - fee`, which is critical for zero-cost bridges (OP, Base, Celo, Arb L2->L1)
     /// that revert on non-zero transport payment. The retained fee is excluded from `amountToAddToBalanceOf`.
     /// @param token The terminal token to bridge.
-    function toRemote(address token, uint256 messagingGasLimit) external payable override {
+    /// @param messagingGasLimit The destination gas limit to request from the bridge.
+    /// @param feeBeneficiary The address that receives the fee project's tokens for the `toRemoteFee` (and any excess
+    /// transport-payment refund on CCIP).
+    function toRemote(address token, uint256 messagingGasLimit, address feeBeneficiary) external payable override {
+        // The fee's tokens go straight to the beneficiary, now or when a retained fee is paid later. Minting them to
+        // the caller would strand them on integrators that cannot attribute a later mint to anyone.
+        if (feeBeneficiary == address(0)) revert JBSucker_ZeroBeneficiary({beneficiary: bytes32(0)});
+
         JBRemoteToken memory remoteToken = _remoteTokenFor[token];
 
         // Ensure that the token does not have an emergency hatch enabled.
@@ -856,7 +857,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             transportPayment: transportPayment,
             token: token,
             remoteToken: remoteToken,
-            messagingGasLimit: messagingGasLimit
+            messagingGasLimit: messagingGasLimit,
+            refundRecipient: feeBeneficiary
         });
         if (_toRemoteFee != 0) {
             _inFlightToRemoteFee -= _toRemoteFee;
@@ -864,8 +866,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             // Best-effort: if the terminal doesn't exist or the pay call reverts, proceed and retain the fee for the
             // fee project (see `payRetainedToRemoteFeeOf`) instead of adding it back to transportPayment, avoiding DoS
             // on zero-cost bridges that revert on non-zero transportPayment.
-            if (!_payToRemoteFee({amount: _toRemoteFee, beneficiary: _msgSender()})) {
-                _retainToRemoteFee({account: _msgSender(), amount: _toRemoteFee});
+            if (!_payToRemoteFee({amount: _toRemoteFee, beneficiary: feeBeneficiary})) {
+                _retainToRemoteFee({account: feeBeneficiary, amount: _toRemoteFee});
             }
         }
     }
@@ -1387,7 +1389,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
                 transportPayment: transportPaymentValue,
                 token: token,
                 remoteToken: currentMapping,
-                messagingGasLimit: messagingGasLimit
+                messagingGasLimit: messagingGasLimit,
+                refundRecipient: address(0)
             });
             transportPaymentSpent = transportPaymentValue;
         }
@@ -1472,6 +1475,34 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         emit RetainedToRemoteFee({account: account, amount: amount, caller: _msgSender()});
     }
 
+    /// @notice Pays a retained `toRemoteFee` for `account` to the fee project, crediting `beneficiary`.
+    /// @param account The account whose retained fee balance is cleared.
+    /// @param beneficiary The address credited as the fee beneficiary in `feeTerminal.pay`.
+    function _payRetainedToRemoteFee(address account, address beneficiary) internal {
+        uint256 amount = retainedToRemoteFeeOf[account];
+        if (amount == 0) revert JBSucker_NoRetainedToRemoteFee(account);
+
+        retainedToRemoteFeeOf[account] = 0;
+        retainedToRemoteFeeBalance -= amount;
+
+        IJBTerminal feeTerminal = _primaryTerminalOf({forProjectId: FEE_PROJECT_ID, token: JBConstants.NATIVE_TOKEN});
+        if (address(feeTerminal) == address(0)) {
+            revert JBSucker_NoTerminalForToken({projectId: FEE_PROJECT_ID, token: JBConstants.NATIVE_TOKEN});
+        }
+
+        feeTerminal.pay{value: amount}({
+            projectId: FEE_PROJECT_ID,
+            token: JBConstants.NATIVE_TOKEN,
+            amount: amount,
+            beneficiary: beneficiary,
+            minReturnedTokens: 0,
+            memo: "",
+            metadata: ""
+        });
+
+        emit RetainedToRemoteFeePaid({account: account, amount: amount, caller: _msgSender()});
+    }
+
     /// @notice Pays a `toRemoteFee` to the fee project's native terminal.
     /// @param amount The fee amount.
     /// @param beneficiary The address credited as the fee beneficiary.
@@ -1530,11 +1561,14 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// @param token The terminal token to bridge the merkle tree of.
     /// @param remoteToken The remote token which the `token` is mapped to.
     /// @param messagingGasLimit The caller-supplied destination gas limit to request from the bridge.
+    /// @param refundRecipient The address to receive any excess transport-payment refund (or `address(0)` to fall back
+    /// to `_msgSender()`).
     function _sendRoot(
         uint256 transportPayment,
         address token,
         JBRemoteToken memory remoteToken,
-        uint256 messagingGasLimit
+        uint256 messagingGasLimit,
+        address refundRecipient
     )
         internal
         virtual
@@ -1589,7 +1623,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             nonce: nonce,
             root: root,
             index: index,
-            messagingGasLimit: messagingGasLimit
+            messagingGasLimit: messagingGasLimit,
+            refundRecipient: refundRecipient
         });
     }
 
@@ -1602,6 +1637,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// @param remoteToken The remote token which the terminal token is mapped to.
     /// @param message The message/root to send to the remote chain.
     /// @param messagingGasLimit The caller-supplied destination gas limit to request from the bridge.
+    /// @param refundRecipient The address to receive any excess transport-payment refund (or `address(0)` to fall back
+    /// to `_msgSender()`).
     // forge-lint: disable-next-line(mixed-case-function)
     function _sendRootOverAMB(
         uint256 transportPayment,
@@ -1610,7 +1647,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         uint256 amount,
         JBRemoteToken memory remoteToken,
         JBMessageRoot memory message,
-        uint256 messagingGasLimit
+        uint256 messagingGasLimit,
+        address refundRecipient
     )
         internal
         virtual;
@@ -2075,6 +2113,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// @param root The merkle root of the outbox tree.
     /// @param index The index of the most recent message that is part of the root.
     /// @param messagingGasLimit The caller-supplied destination gas limit to request from the bridge.
+    /// @param refundRecipient The address to receive any excess transport-payment refund (or `address(0)` to fall back
+    /// to `_msgSender()`).
     function _buildSnapshotAndSend(
         uint256 transportPayment,
         address token,
@@ -2083,7 +2123,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         uint64 nonce,
         bytes32 root,
         uint256 index,
-        uint256 messagingGasLimit
+        uint256 messagingGasLimit,
+        address refundRecipient
     )
         private
     {
@@ -2110,7 +2151,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             amount: amount,
             remoteToken: remoteToken,
             message: message,
-            messagingGasLimit: messagingGasLimit
+            messagingGasLimit: messagingGasLimit,
+            refundRecipient: refundRecipient
         });
     }
 

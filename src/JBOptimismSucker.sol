@@ -130,7 +130,8 @@ contract JBOptimismSucker is JBSucker, IJBOptimismSucker {
         uint256 amount,
         JBRemoteToken memory remoteToken,
         JBMessageRoot memory message,
-        uint256 messagingGasLimit
+        uint256 messagingGasLimit,
+        address
     )
         internal
         virtual
