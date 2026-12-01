@@ -317,7 +317,7 @@ contract JBCCIPSucker is JBSucker, IAny2EVMMessageReceiver {
     }
 
     /// @notice Uses CCIP to send the root and assets over the bridge to the peer.
-    /// @dev Delegates CCIP message construction and sending to JBCCIPLib (via DELEGATECALL) to reduce bytecode.
+    /// @dev Uses internal library `JBCCIPLib` for CCIP message construction and sending.
     /// @dev Supports two fee modes:
     ///   - `transportPayment > 0`: pay CCIP fees in native ETH (existing behavior).
     ///   - `transportPayment == 0`: pay CCIP fees in LINK pulled from the caller (`_msgSender()`) via `transferFrom`.

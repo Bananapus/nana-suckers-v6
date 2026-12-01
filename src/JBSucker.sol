@@ -1744,8 +1744,7 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         internal
         virtual
     {
-        // Calculate the root based on the leaf, the branch, and the index.
-        // Delegates to JBSuckerLib (via DELEGATECALL) to keep MerkleLib.branchRoot bytecode out of each sucker.
+        // Calculate the root based on the leaf, the branch, and the index via `JBSuckerLib`.
         bytes32 root = JBSuckerLib.computeBranchRoot({item: leafHash, branch: leaves, index: index});
 
         // Revert if the computed root does not match the expected inbox root.
@@ -1880,8 +1879,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         }
     }
 
-    /// @notice Compute the merkle root of an outbox tree by reading its branch into memory and delegating
-    /// to JBSuckerLib.computeTreeRoot (via DELEGATECALL). Replaces inlined MerkleLib.root() to save ~3KB.
+    /// @notice Compute the merkle root of an outbox tree by reading its branch into memory and calling
+    /// `JBSuckerLib.computeTreeRoot`.
     /// @param tree The storage-backed merkle tree.
     /// @return The merkle root.
     function _computeOutboxRoot(MerkleLib.Tree storage tree) internal view returns (bytes32) {
@@ -2067,8 +2066,7 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     //*********************************************************************//
 
     /// @notice Builds the cross-chain snapshot message and sends it over the bridge.
-    /// @dev Delegates snapshot construction to JBSuckerLib (deployed library, called via DELEGATECALL) to reduce
-    /// child contract bytecode.
+    /// @dev Calls internal library `JBSuckerLib.buildSnapshotMessage` to assemble the message.
     /// @param transportPayment The amount of `msg.value` that is going to get paid for sending this message.
     /// @param token The terminal token to bridge.
     /// @param remoteToken The remote token which the terminal token is mapped to.
