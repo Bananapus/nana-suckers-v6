@@ -500,6 +500,7 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             terminalTokenAmount: claimData.leaf.terminalTokenAmount,
             beneficiary: claimData.leaf.beneficiary,
             metadata: claimData.leaf.metadata,
+            originBeneficiary: claimData.leaf.originBeneficiary,
             index: claimData.leaf.index,
             leaves: claimData.proof
         });
@@ -508,19 +509,19 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         _outboxOf[claimData.token].balance -= claimData.leaf.terminalTokenAmount;
 
         emit EmergencyExit({
-            beneficiary: _toAddress(claimData.leaf.beneficiary),
+            beneficiary: _toAddress(claimData.leaf.originBeneficiary),
             token: claimData.token,
             terminalTokenAmount: claimData.leaf.terminalTokenAmount,
             projectTokenCount: claimData.leaf.projectTokenCount,
             caller: _msgSender()
         });
 
-        // Give the user their project tokens, send the project its funds.
+        // Give the origin-chain beneficiary their project tokens, send the project its funds.
         _handleClaim({
             terminalToken: claimData.token,
             terminalTokenAmount: claimData.leaf.terminalTokenAmount,
             projectTokenAmount: claimData.leaf.projectTokenCount,
-            beneficiary: claimData.leaf.beneficiary
+            beneficiary: claimData.leaf.originBeneficiary
         });
     }
 
@@ -1085,6 +1086,7 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             terminalTokenAmount: claimData.leaf.terminalTokenAmount,
             beneficiary: claimData.leaf.beneficiary,
             metadata: claimData.leaf.metadata,
+            originBeneficiary: claimData.leaf.originBeneficiary,
             index: claimData.leaf.index,
             leaves: claimData.proof
         });
@@ -1251,12 +1253,14 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         // Guard against amounts that would overflow uint128 on SVM, which caps bridged amounts at uint128.
         if (terminalTokenAmount > type(uint128).max) revert JBSucker_AmountExceedsUint128(terminalTokenAmount);
         if (projectTokenCount > type(uint128).max) revert JBSucker_AmountExceedsUint128(projectTokenCount);
-        // Build a hash based on the token amounts, the beneficiary, and the attribution metadata.
+        address caller = _msgSender();
+        // Build a hash based on the token amounts, destination beneficiary, attribution metadata, and origin caller.
         bytes32 hashed = _buildTreeHash({
             projectTokenCount: projectTokenCount,
             terminalTokenAmount: terminalTokenAmount,
             beneficiary: beneficiary,
-            metadata: metadata
+            metadata: metadata,
+            originBeneficiary: bytes32(uint256(uint160(caller)))
         });
 
         // Get the outbox in storage.
@@ -1275,7 +1279,7 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             projectTokenCount: projectTokenCount,
             terminalTokenAmount: terminalTokenAmount,
             metadata: metadata,
-            caller: _msgSender()
+            caller: caller
         });
     }
 
@@ -1655,6 +1659,7 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         uint256 terminalTokenAmount,
         bytes32 beneficiary,
         bytes32 metadata,
+        bytes32 originBeneficiary,
         uint256 index,
         bytes32[_TREE_DEPTH] calldata leaves
     )
@@ -1679,7 +1684,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             projectTokenCount: projectTokenCount,
             terminalTokenAmount: terminalTokenAmount,
             beneficiary: beneficiary,
-            metadata: metadata
+            metadata: metadata,
+            originBeneficiary: originBeneficiary
         });
         executedLeafHashOf[terminalToken][index] = leafHash;
 
@@ -1759,6 +1765,7 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         uint256 terminalTokenAmount,
         bytes32 beneficiary,
         bytes32 metadata,
+        bytes32 originBeneficiary,
         uint256 index,
         bytes32[_TREE_DEPTH] calldata leaves
     )
@@ -1809,7 +1816,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
                 projectTokenCount: projectTokenCount,
                 terminalTokenAmount: terminalTokenAmount,
                 beneficiary: beneficiary,
-                metadata: metadata
+                metadata: metadata,
+                originBeneficiary: originBeneficiary
             }),
             index: index,
             leaves: leaves
@@ -1835,20 +1843,24 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// @notice Builds a hash as they are stored in the merkle tree.
     /// @param projectTokenCount The number of project tokens to cash out.
     /// @param terminalTokenAmount The amount of terminal tokens to reclaim from the cash out.
-    /// @param beneficiary The beneficiary which will receive the project tokens (bytes32 for cross-VM compatibility).
+    /// @param beneficiary The beneficiary which will receive the project tokens on the destination chain (bytes32 for
+    /// cross-VM compatibility).
     /// @param metadata Opaque caller-defined attribution payload travelling inside the leaf hash.
+    /// @param originBeneficiary The origin-chain caller credited if `exitThroughEmergencyHatch` is invoked (bytes32 for
+    /// cross-VM symmetry).
     /// @return hash The keccak256 hash of the leaf data.
     function _buildTreeHash(
         uint256 projectTokenCount,
         uint256 terminalTokenAmount,
         bytes32 beneficiary,
-        bytes32 metadata
+        bytes32 metadata,
+        bytes32 originBeneficiary
     )
         internal
         pure
         returns (bytes32 hash)
     {
-        // All four arguments are 32 bytes — hash from free memory to avoid abi.encode allocation overhead.
+        // All five arguments are 32 bytes — hash from free memory to avoid abi.encode allocation overhead.
         // forge-lint: disable-next-line(asm-keccak256)
         assembly {
             let ptr := mload(0x40)
@@ -1856,7 +1868,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             mstore(add(ptr, 0x20), terminalTokenAmount)
             mstore(add(ptr, 0x40), beneficiary)
             mstore(add(ptr, 0x60), metadata)
-            hash := keccak256(ptr, 0x80)
+            mstore(add(ptr, 0x80), originBeneficiary)
+            hash := keccak256(ptr, 0xa0)
         }
     }
 
