@@ -116,7 +116,6 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     error JBSucker_NotPeer(bytes32 caller);
 
     /// @notice Thrown when a send is attempted but there is nothing new in the outbox to bridge.
-    error JBSucker_ZeroMessagingGasLimit();
     error JBSucker_NothingToSend(address token, uint256 outboxBalance, uint256 treeCount, uint256 numberOfClaimsSent);
 
     /// @notice Thrown when no retained failed `toRemoteFee` exists for the given account.
@@ -152,6 +151,9 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
 
     /// @notice Thrown when bridging is attempted for a project that has no ERC-20 token deployed.
     error JBSucker_ZeroERC20Token(uint256 projectId);
+
+    /// @notice Thrown when a caller supplies a zero destination messaging gas limit on a bridge that requires one.
+    error JBSucker_ZeroMessagingGasLimit();
 
     /// @notice Thrown when a bridge is queued with zero project tokens.
     error JBSucker_ZeroProjectTokenCount();
@@ -336,17 +338,6 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// simply vanishes.
     /// @custom:param chainId The peer chain to read the contexts of.
     mapping(uint256 chainId => JBSourceContext[]) private _peerContextsOf;
-
-    //*********************************************************************//
-    // -------------- internal transient stored properties -------------- //
-    //*********************************************************************//
-
-    /// @notice The destination gas limit the `toRemote` or `syncAccountingData` call in progress asked for.
-    /// @dev Set by the entry point and consumed once by `_messagingGasLimit`, so the chain-specific senders need no
-    /// extra parameter and a request cannot leak into a later send. There is no protocol default or floor: a
-    /// destination gas number is tuned to one set of gas rules and goes stale at the next repricing, so the caller,
-    /// who can simulate the remote `fromRemote` or `fromRemoteAccounting`, supplies it every time.
-    uint256 internal transient _messagingGasLimitRequest;
 
     //*********************************************************************//
     // ---------------------------- constructor -------------------------- //
@@ -669,15 +660,15 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         uint256 transportPaymentValue = disableCandidates == 0 ? 0 : msg.value / disableCandidates;
         uint256 transportPaymentSpent;
         for (uint256 i; i < maps.length;) {
-            // Disabling a mapping with pending claims flushes the outbox with a final message, which needs the
-            // caller's destination gas limit. The request is consumed per send, so set it before each mapping.
-            _messagingGasLimitRequest = messagingGasLimit;
-            transportPaymentSpent += _mapToken({map: maps[i], transportPaymentValue: transportPaymentValue});
+            // Disabling a mapping with pending claims flushes the outbox with a final message using the caller's
+            // destination gas limit.
+            transportPaymentSpent += _mapToken({
+                map: maps[i], transportPaymentValue: transportPaymentValue, messagingGasLimit: messagingGasLimit
+            });
             unchecked {
                 ++i;
             }
         }
-        delete _messagingGasLimitRequest;
 
         // Return enable-only value, duplicate/no-op disable value, and integer-division dust to the caller.
         if (msg.value > transportPaymentSpent) {
@@ -799,8 +790,6 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         // Accounting-only messages are outbound bridge messages and follow the same deprecation boundary as roots.
         _requireSendingEnabled();
 
-        _messagingGasLimitRequest = messagingGasLimit;
-
         uint256 sourceTimestamp = _nextSourceTimestamp();
         JBAccountingSnapshot memory snapshot = JBSuckerLib.buildAccountingSnapshot({
             directory: DIRECTORY,
@@ -813,7 +802,9 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
 
         emit AccountingDataSynced({sourceTimestamp: sourceTimestamp, caller: _msgSender()});
 
-        _sendAccountingSnapshotOverAMB({transportPayment: msg.value, snapshot: snapshot});
+        _sendAccountingSnapshotOverAMB({
+            transportPayment: msg.value, snapshot: snapshot, messagingGasLimit: messagingGasLimit
+        });
     }
 
     /// @notice Send the accumulated outbox merkle root and locked terminal-token funds for a given `token` across the
@@ -827,8 +818,6 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// that revert on non-zero transport payment. The retained fee is excluded from `amountToAddToBalanceOf`.
     /// @param token The terminal token to bridge.
     function toRemote(address token, uint256 messagingGasLimit) external payable override {
-        _messagingGasLimitRequest = messagingGasLimit;
-
         JBRemoteToken memory remoteToken = _remoteTokenFor[token];
 
         // Ensure that the token does not have an emergency hatch enabled.
@@ -861,7 +850,12 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         // in transient storage during `_sendRoot` so callbacks cannot count the in-flight fee toward
         // `amountToAddToBalanceOf(NATIVE_TOKEN)`.
         if (_toRemoteFee != 0) _inFlightToRemoteFee += _toRemoteFee;
-        _sendRoot({transportPayment: transportPayment, token: token, remoteToken: remoteToken});
+        _sendRoot({
+            transportPayment: transportPayment,
+            token: token,
+            remoteToken: remoteToken,
+            messagingGasLimit: messagingGasLimit
+        });
         if (_toRemoteFee != 0) {
             _inFlightToRemoteFee -= _toRemoteFee;
 
@@ -1142,10 +1136,9 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// @param map The local and remote terminal token addresses to map, and minimum amount/gas limits for bridging
     /// them.
     function mapToken(JBTokenMapping calldata map, uint256 messagingGasLimit) public payable override {
-        // Only a disable with pending claims sends a message; the request is consumed by that send or cleared below.
-        _messagingGasLimitRequest = messagingGasLimit;
-        uint256 transportPaymentSpent = _mapToken({map: map, transportPaymentValue: msg.value});
-        delete _messagingGasLimitRequest;
+        uint256 transportPaymentSpent = _mapToken({
+            map: map, transportPaymentValue: msg.value, messagingGasLimit: messagingGasLimit
+        });
         if (msg.value > transportPaymentSpent) {
             _sendNativeTo({beneficiary: payable(_msgSender()), amount: msg.value - transportPaymentSpent});
         }
@@ -1318,10 +1311,12 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// @param map The local and remote terminal token addresses to map, and minimum amount/gas limits for bridging
     /// them.
     /// @param transportPaymentValue The amount of `msg.value` to send for the token mapping.
+    /// @param messagingGasLimit The destination gas limit for any final outbox flush triggered by disabling a mapping.
     /// @return transportPaymentSpent The amount of transport payment used by a final outbox flush.
     function _mapToken(
         JBTokenMapping calldata map,
-        uint256 transportPaymentValue
+        uint256 transportPaymentValue,
+        uint256 messagingGasLimit
     )
         internal
         returns (uint256 transportPaymentSpent)
@@ -1387,7 +1382,12 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             // Disable before external call to prevent reentrancy via prepare().
             // _sendRoot uses the `currentMapping` parameter, not storage, so this is safe.
             _remoteTokenFor[token].enabled = false;
-            _sendRoot({transportPayment: transportPaymentValue, token: token, remoteToken: currentMapping});
+            _sendRoot({
+                transportPayment: transportPaymentValue,
+                token: token,
+                remoteToken: currentMapping,
+                messagingGasLimit: messagingGasLimit
+            });
             transportPaymentSpent = transportPaymentValue;
         }
 
@@ -1499,16 +1499,19 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// @dev Bridge-specific implementations override this for supported transports.
     /// @param transportPayment The amount of `msg.value` paid to the transport for this message.
     /// @param snapshot The accounting snapshot to send to the remote chain.
+    /// @param messagingGasLimit The caller-supplied destination gas limit to request from the bridge.
     // forge-lint: disable-next-line(mixed-case-function)
     function _sendAccountingSnapshotOverAMB(
         uint256 transportPayment,
-        JBAccountingSnapshot memory snapshot
+        JBAccountingSnapshot memory snapshot,
+        uint256 messagingGasLimit
     )
         internal
         virtual
     {
         transportPayment;
         snapshot;
+        messagingGasLimit;
         revert JBSucker_AccountingSyncUnsupported();
     }
 
@@ -1525,7 +1528,16 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// @param transportPayment The amount of `msg.value` paid to the transport for this message.
     /// @param token The terminal token to bridge the merkle tree of.
     /// @param remoteToken The remote token which the `token` is mapped to.
-    function _sendRoot(uint256 transportPayment, address token, JBRemoteToken memory remoteToken) internal virtual {
+    /// @param messagingGasLimit The caller-supplied destination gas limit to request from the bridge.
+    function _sendRoot(
+        uint256 transportPayment,
+        address token,
+        JBRemoteToken memory remoteToken,
+        uint256 messagingGasLimit
+    )
+        internal
+        virtual
+    {
         // Ensure the token is mapped to an address on the remote chain.
         if (remoteToken.addr == bytes32(0)) revert JBSucker_TokenNotMapped(token);
 
@@ -1575,7 +1587,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             amount: amount,
             nonce: nonce,
             root: root,
-            index: index
+            index: index,
+            messagingGasLimit: messagingGasLimit
         });
     }
 
@@ -1587,6 +1600,7 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// @param amount The amount of terminal tokens to bridge.
     /// @param remoteToken The remote token which the terminal token is mapped to.
     /// @param message The message/root to send to the remote chain.
+    /// @param messagingGasLimit The caller-supplied destination gas limit to request from the bridge.
     // forge-lint: disable-next-line(mixed-case-function)
     function _sendRootOverAMB(
         uint256 transportPayment,
@@ -1594,7 +1608,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         address token,
         uint256 amount,
         JBRemoteToken memory remoteToken,
-        JBMessageRoot memory message
+        JBMessageRoot memory message,
+        uint256 messagingGasLimit
     )
         internal
         virtual;
@@ -1923,16 +1938,6 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         return 14 days;
     }
 
-    /// @notice The destination gas limit for the message being sent, as the caller asked for it.
-    /// @dev Consumed once per send. Every bridge variant sizes its outbound gas limit from this, so the OP-stack,
-    /// Arbitrum and CCIP suckers behave identically. Reverts on zero: a message with no gas can never land.
-    /// @return gasLimit The destination gas limit to request from the bridge.
-    function _messagingGasLimit() internal returns (uint256 gasLimit) {
-        gasLimit = _messagingGasLimitRequest;
-        if (gasLimit == 0) revert JBSucker_ZeroMessagingGasLimit();
-        delete _messagingGasLimitRequest;
-    }
-
     /// @notice The calldata. Preferred to use over `msg.data`.
     /// @return calldata The `msg.data` of this call.
     function _msgData() internal view override(ERC2771Context, Context) returns (bytes calldata) {
@@ -2043,7 +2048,7 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
 
     /// @notice Allow sucker implementations to add/override mapping rules to suit their specific needs.
     /// @param map The token mapping to validate.
-    function _validateTokenMapping(JBTokenMapping calldata map) internal pure virtual {
+    function _validateTokenMapping(JBTokenMapping calldata map) internal view virtual {
         // If the token being mapped is the native token, the `remoteToken` must also be the native token.
         // The native token can also be mapped to the 0 address, which is used to disable native token bridging.
         if (map.localToken == JBConstants.NATIVE_TOKEN) {
@@ -2068,6 +2073,7 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
     /// @param nonce The outbox nonce for this send.
     /// @param root The merkle root of the outbox tree.
     /// @param index The index of the most recent message that is part of the root.
+    /// @param messagingGasLimit The caller-supplied destination gas limit to request from the bridge.
     function _buildSnapshotAndSend(
         uint256 transportPayment,
         address token,
@@ -2075,7 +2081,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
         uint256 amount,
         uint64 nonce,
         bytes32 root,
-        uint256 index
+        uint256 index,
+        uint256 messagingGasLimit
     )
         private
     {
@@ -2101,7 +2108,8 @@ abstract contract JBSucker is ERC2771Context, JBPermissioned, Initializable, ERC
             token: token,
             amount: amount,
             remoteToken: remoteToken,
-            message: message
+            message: message,
+            messagingGasLimit: messagingGasLimit
         });
     }
 

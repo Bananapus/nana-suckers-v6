@@ -256,18 +256,22 @@ contract JBCCIPSucker is JBSucker, IAny2EVMMessageReceiver {
     /// @dev Supports the same native/LINK fee modes as root messages, but never transports token amounts.
     /// @param transportPayment The amount of `msg.value` that is going to get paid for sending this message.
     /// @param snapshot The accounting snapshot to send to the remote peer.
+    /// @param messagingGasLimit The caller-supplied destination gas limit to request from CCIP.
     // forge-lint: disable-next-line(mixed-case-function)
     function _sendAccountingSnapshotOverAMB(
         uint256 transportPayment,
-        JBAccountingSnapshot memory snapshot
+        JBAccountingSnapshot memory snapshot,
+        uint256 messagingGasLimit
     )
         internal
         virtual
         override
     {
+        if (messagingGasLimit == 0) revert JBSucker_ZeroMessagingGasLimit();
+
         _sendCcipMessage({
             transportPayment: transportPayment,
-            gasLimit: _messagingGasLimit(),
+            gasLimit: messagingGasLimit,
             encodedPayload: abi.encode(_CCIP_MSG_TYPE_ACCOUNTING, abi.encode(snapshot)),
             tokenAmounts: new Client.EVMTokenAmount[](0)
         });
@@ -327,6 +331,7 @@ contract JBCCIPSucker is JBSucker, IAny2EVMMessageReceiver {
     /// @param amount The amount of tokens to bridge.
     /// @param remoteToken Information about the remote token to bridge to.
     /// @param suckerMessage The message root to send to the remote peer.
+    /// @param messagingGasLimit The caller-supplied destination gas limit to request from CCIP.
     // forge-lint: disable-next-line(mixed-case-function)
     function _sendRootOverAMB(
         uint256 transportPayment,
@@ -334,14 +339,17 @@ contract JBCCIPSucker is JBSucker, IAny2EVMMessageReceiver {
         address token,
         uint256 amount,
         JBRemoteToken memory remoteToken,
-        JBMessageRoot memory suckerMessage
+        JBMessageRoot memory suckerMessage,
+        uint256 messagingGasLimit
     )
         internal
         virtual
         override
     {
+        if (messagingGasLimit == 0) revert JBSucker_ZeroMessagingGasLimit();
+
         // Budget for the root receiver plus the accounting contexts carried in the root message.
-        uint256 gasLimit = _messagingGasLimit();
+        uint256 gasLimit = messagingGasLimit;
         Client.EVMTokenAmount[] memory tokenAmounts;
 
         if (amount != 0) {

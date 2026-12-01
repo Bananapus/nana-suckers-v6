@@ -26,6 +26,7 @@ import {ARBChains} from "./libraries/ARBChains.sol";
 import {JBAccountingSnapshot} from "./structs/JBAccountingSnapshot.sol";
 import {JBMessageRoot} from "./structs/JBMessageRoot.sol";
 import {JBRemoteToken} from "./structs/JBRemoteToken.sol";
+import {JBTokenMapping} from "./structs/JBTokenMapping.sol";
 
 /// @notice A `JBSucker` implementation that bridges Juicebox project tokens and terminal-token funds between Ethereum
 /// L1 and Arbitrum L2 using the native Arbitrum Inbox/Outbox (for messages) and Gateway Router (for ERC-20 transfers).
@@ -38,6 +39,10 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
     /// @notice Thrown when the provided transport payment is insufficient to cover the cost of the Arbitrum retryable
     /// ticket.
     error JBArbitrumSucker_NotEnoughGas(uint256 payment, uint256 cost);
+
+    /// @notice Thrown when an Arbitrum L1->L2 ERC-20 token mapping specifies a zero `minGas`, which would cause
+    /// retryable tickets to fail auto-redemption and expire after 7 days.
+    error JBArbitrumSucker_ZeroMinGas();
 
     //*********************************************************************//
     // --------------- public immutable stored properties ---------------- //
@@ -139,10 +144,13 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
     /// @notice Uses the L1/L2 message bridge to send accounting data over the bridge to the peer.
     /// @param transportPayment The amount of `msg.value` that is going to get paid for sending this message.
     /// @param snapshot The accounting snapshot to send to the remote peer.
+    /// @param messagingGasLimit The caller-supplied L2 destination gas limit (ignored on L2->L1 where ArbSys does not
+    /// take a destination gas limit).
     // forge-lint: disable-next-line(mixed-case-function)
     function _sendAccountingSnapshotOverAMB(
         uint256 transportPayment,
-        JBAccountingSnapshot memory snapshot
+        JBAccountingSnapshot memory snapshot,
+        uint256 messagingGasLimit
     )
         internal
         override
@@ -161,10 +169,11 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
                 amount: 0,
                 data: data,
                 remoteToken: remoteToken,
-                gasLimit: _messagingGasLimit()
+                gasLimit: messagingGasLimit
             });
         } else {
-            // L2→L1 via ArbSys is free — reject any transport payment.
+            // L2→L1 via ArbSys is free and takes no destination gas limit (L1 execution gas is supplied at outbox
+            // execution time), so `messagingGasLimit` is intentionally ignored here.
             if (transportPayment != 0) revert JBSucker_UnexpectedMsgValue(transportPayment);
             _toL1({token: JBConstants.NATIVE_TOKEN, amount: 0, data: data, remoteToken: remoteToken});
         }
@@ -174,6 +183,8 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
     /// @param transportPayment the amount of `msg.value` that is going to get paid for sending this message.
     /// @param token The token to bridge the outbox tree for.
     /// @param remoteToken Information about the remote token to bridge to.
+    /// @param messagingGasLimit The caller-supplied L2 destination gas limit (ignored on L2->L1 where ArbSys does not
+    /// take a destination gas limit).
     // forge-lint: disable-next-line(mixed-case-function)
     function _sendRootOverAMB(
         uint256 transportPayment,
@@ -181,7 +192,8 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
         address token,
         uint256 amount,
         JBRemoteToken memory remoteToken,
-        JBMessageRoot memory message
+        JBMessageRoot memory message,
+        uint256 messagingGasLimit
     )
         internal
         override
@@ -199,10 +211,11 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
                 amount: amount,
                 data: data,
                 remoteToken: remoteToken,
-                gasLimit: _messagingGasLimit()
+                gasLimit: messagingGasLimit
             });
         } else {
-            // L2→L1 via ArbSys is free — reject any transport payment.
+            // L2→L1 via ArbSys is free and takes no destination gas limit (L1 execution gas is supplied at outbox
+            // execution time), so `messagingGasLimit` is intentionally ignored here.
             if (transportPayment != 0) revert JBSucker_UnexpectedMsgValue(transportPayment);
             _toL1({token: token, amount: amount, data: data, remoteToken: remoteToken});
         }
@@ -274,6 +287,8 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
     )
         internal
     {
+        if (gasLimit == 0) revert JBSucker_ZeroMessagingGasLimit();
+
         uint256 nativeValue;
         uint256 maxFeePerGas = block.basefee;
         uint256 callTransportCost;
@@ -387,5 +402,21 @@ contract JBArbitrumSucker is JBSucker, IJBArbitrumSucker {
 
         // If we are the L2 peer, check using the `AddressAliasHelper`.
         return sender == AddressAliasHelper.applyL1ToL2Alias(peerAddress);
+    }
+
+    /// @notice Validate an Arbitrum token mapping, requiring non-zero `minGas` for L1->L2 ERC-20 mappings.
+    /// @param map The token mapping to validate.
+    function _validateTokenMapping(JBTokenMapping calldata map) internal view virtual override {
+        super._validateTokenMapping(map);
+
+        // On Arbitrum L1->L2, ERC-20 transfers create a separate retryable ticket whose L2 gas limit is
+        // `remoteToken.minGas`. A zero `minGas` causes every ERC-20 retryable ticket to fail auto-redemption and
+        // expire after 7 days. Disable mappings (`remoteToken == bytes32(0)`) do not enable new transfers.
+        if (
+            LAYER == JBLayer.L1 && map.localToken != JBConstants.NATIVE_TOKEN && map.remoteToken != bytes32(0)
+                && map.minGas == 0
+        ) {
+            revert JBArbitrumSucker_ZeroMinGas();
+        }
     }
 }

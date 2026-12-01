@@ -12,6 +12,12 @@ import {JBSuckersPair} from "../structs/JBSuckersPair.sol";
 interface IJBSuckerRegistry {
     // Events
 
+    /// @notice Emitted when the maximum messaging gas limit is changed.
+    /// @param oldMaxGasLimit The previous maximum messaging gas limit.
+    /// @param newMaxGasLimit The new maximum messaging gas limit (0 disables the cap).
+    /// @param caller The address that changed the limit.
+    event MaxMessagingGasLimitChanged(uint256 oldMaxGasLimit, uint256 newMaxGasLimit, address caller);
+
     /// @notice Emitted when a sucker deployer is added to the allowlist.
     /// @param deployer The address of the deployer that was allowed.
     /// @param caller The address that allowed the deployer.
@@ -82,6 +88,10 @@ interface IJBSuckerRegistry {
     /// @param addr The address of the sucker to check.
     /// @return Whether the sucker belongs to the project.
     function isSuckerOf(uint256 projectId, address addr) external view returns (bool);
+
+    /// @notice The upper gas cap enforced on caller-supplied destination messaging gas limits (0 disables the cap).
+    /// @return The maximum messaging gas limit.
+    function maxMessagingGasLimit() external view returns (uint256);
 
     /// @notice The freshest accounting record per source chain that a project's suckers hold, for re-gossiping.
     /// @dev A sucker building an outbound gossip bundle calls this to gather the project's full cross-chain knowledge,
@@ -248,6 +258,11 @@ interface IJBSuckerRegistry {
         bytes32[] calldata remoteTokens
     )
         external;
+
+    /// @notice Set the upper gas cap enforced on caller-supplied destination messaging gas limits (0 disables the cap).
+    /// Owner only.
+    /// @param maxGasLimit The new maximum messaging gas limit, or 0 to disable the cap.
+    function setMaxMessagingGasLimit(uint256 maxGasLimit) external;
 
     /// @notice Set the ETH fee (in wei) paid on each toRemote() call. Owner only.
     /// @param fee The new fee amount in wei.

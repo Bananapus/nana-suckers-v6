@@ -102,6 +102,11 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
     // --------------------- public stored properties -------------------- //
     //*********************************************************************//
 
+    /// @notice The upper gas cap enforced on caller-supplied destination messaging gas limits (0 disables the cap).
+    /// @dev Prevents griefing on bridges like OP Stack L2->L1 where an oversized gas limit makes a message
+    /// un-relayable and strands bridged ETH, while remaining owner-updatable as chain gas limits evolve.
+    uint256 public override maxMessagingGasLimit;
+
     /// @notice Tracks whether the specified sucker deployer is approved by this registry.
     /// @custom:param deployer The address of the deployer to check.
     mapping(address deployer => bool) public override suckerDeployerIsAllowed;
@@ -149,6 +154,7 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
         PRICES = prices;
         PROJECTS = directory.PROJECTS();
         toRemoteFee = MAX_TO_REMOTE_FEE;
+        maxMessagingGasLimit = 10_000_000;
     }
 
     //*********************************************************************//
@@ -1180,6 +1186,18 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
                 ++i;
             }
         }
+    }
+
+    /// @notice Set the upper gas cap enforced on caller-supplied destination messaging gas limits (0 disables the cap).
+    /// @dev Only callable by the contract owner. Guards bridges like OP Stack L2->L1 where an oversized gas limit can
+    /// make a message un-relayable and strand bridged ETH, while remaining updatable as chain gas limits evolve.
+    /// @param maxGasLimit The new maximum messaging gas limit, or 0 to disable the cap.
+    function setMaxMessagingGasLimit(uint256 maxGasLimit) public override onlyOwner {
+        uint256 oldMaxGasLimit = maxMessagingGasLimit;
+        maxMessagingGasLimit = maxGasLimit;
+        emit MaxMessagingGasLimitChanged({
+            oldMaxGasLimit: oldMaxGasLimit, newMaxGasLimit: maxGasLimit, caller: _msgSender()
+        });
     }
 
     /// @notice Set the ETH fee (in wei) paid into the fee project on each toRemote() call.

@@ -59,7 +59,7 @@ contract JBCeloSucker is JBOptimismSucker {
 
     /// @notice Returns the chain on which the peer is located.
     /// @return chainId of the peer.
-    function peerChainId() external view virtual override returns (uint256) {
+    function peerChainId() public view virtual override returns (uint256) {
         uint256 chainId = block.chainid;
         if (chainId == 1) return 42_220;
         if (chainId == 42_220) return 1;
@@ -117,6 +117,7 @@ contract JBCeloSucker is JBOptimismSucker {
     /// @param transportPayment the amount of `msg.value` that is going to get paid for sending this message.
     /// @param token The token to bridge the outbox tree for.
     /// @param remoteToken Information about the remote token to bridge to.
+    /// @param messagingGasLimit The caller-supplied destination gas limit to request from the OP messenger.
     // forge-lint: disable-next-line(mixed-case-function)
     function _sendRootOverAMB(
         uint256 transportPayment,
@@ -124,7 +125,8 @@ contract JBCeloSucker is JBOptimismSucker {
         address token,
         uint256 amount,
         JBRemoteToken memory remoteToken,
-        JBMessageRoot memory message
+        JBMessageRoot memory message,
+        uint256 messagingGasLimit
     )
         internal
         override
@@ -170,18 +172,15 @@ contract JBCeloSucker is JBOptimismSucker {
         OPMESSENGER.sendMessage({
             target: peerAddress,
             message: abi.encodeCall(JBSucker.fromRemote, (message)),
-            gasLimit: _messagingGasLimit()
+            gasLimit: _validatedGasLimit(messagingGasLimit)
         });
     }
 
     /// @notice Allow `NATIVE_TOKEN` to map to any remote token (not just `NATIVE_TOKEN`).
     /// @dev Celo uses CELO as native gas token. ETH is an ERC-20 on Celo. So `NATIVE_TOKEN` on L1
     /// maps to an ERC-20 address on Celo, not to `NATIVE_TOKEN`. The base class restriction is removed.
-    function _validateTokenMapping(JBTokenMapping calldata map) internal pure virtual override {
-        // Enforce a reasonable minimum gas limit for bridging. Since we always bridge as ERC-20
-        // (wrapping native tokens), all tokens need sufficient gas for an ERC-20 transfer.
-        if (map.minGas < MESSENGER_ERC20_MIN_GAS_LIMIT) {
-            revert JBSucker_BelowMinGas({minGas: map.minGas, minGasLimit: MESSENGER_ERC20_MIN_GAS_LIMIT});
-        }
+    function _validateTokenMapping(JBTokenMapping calldata) internal pure virtual override {
+        // Celo wraps native ETH as ERC-20, so the base class native-token rule does not apply, and the protocol no
+        // longer enforces a hardcoded floor on `minGas`.
     }
 }
