@@ -4,6 +4,7 @@ pragma solidity ^0.8.0;
 import {IJBDirectory} from "@bananapus/core-v6/src/interfaces/IJBDirectory.sol";
 import {IJBProjects} from "@bananapus/core-v6/src/interfaces/IJBProjects.sol";
 
+import {JBAccountingPolicy} from "../structs/JBAccountingPolicy.sol";
 import {JBChainAccounting} from "../structs/JBChainAccounting.sol";
 import {JBSuckerDeployerConfig} from "../structs/JBSuckerDeployerConfig.sol";
 import {JBSuckersPair} from "../structs/JBSuckersPair.sol";
@@ -11,6 +12,35 @@ import {JBSuckersPair} from "../structs/JBSuckersPair.sol";
 /// @notice The interface for the sucker registry, which tracks deployed suckers and manages deployer allowlists.
 interface IJBSuckerRegistry {
     // Events
+
+    /// @notice Emitted when a project's maximum allowed peer-chain snapshot age is updated or sealed.
+    /// @param projectId The ID of the project whose staleness policy was updated.
+    /// @param maxSnapshotAge The maximum allowed snapshot age in seconds, or zero when disabled.
+    /// @param seal Whether the staleness policy was permanently sealed by this call.
+    /// @param caller The address that updated the staleness policy.
+    event SetAccountingMaxSnapshotAge(uint256 indexed projectId, uint48 maxSnapshotAge, bool seal, address caller);
+
+    /// @notice Emitted when a project's required peer-chain trust set and ingress-path enforcement are updated or
+    /// sealed.
+    /// @param projectId The ID of the project whose accounting trust set was updated.
+    /// @param requiredChainIds The deduplicated peer chain IDs required for aggregate accounting views.
+    /// @param enforceIngressPaths Whether aggregate accounting views only accept explicitly allowed `(chainId, sucker)`
+    /// pairs.
+    /// @param seal Whether the trust set and ingress-path configuration were permanently sealed by this call.
+    /// @param caller The address that updated the accounting trust set.
+    event SetAccountingTrustSet(
+        uint256 indexed projectId, uint256[] requiredChainIds, bool enforceIngressPaths, bool seal, address caller
+    );
+
+    /// @notice Emitted when a sucker's accounting ingress permission for a specific peer chain is updated.
+    /// @param projectId The ID of the project.
+    /// @param chainId The peer chain ID whose accounting records this sucker may supply.
+    /// @param sucker The address of the sucker.
+    /// @param allowed Whether the sucker is allowed to supply accounting records for `chainId`.
+    /// @param caller The address that updated the permission.
+    event SetAllowedAccountingSucker(
+        uint256 indexed projectId, uint256 indexed chainId, address indexed sucker, bool allowed, address caller
+    );
 
     /// @notice Emitted when a sucker deployer is added to the allowlist.
     /// @param deployer The address of the deployer that was allowed.
@@ -75,6 +105,11 @@ interface IJBSuckerRegistry {
     /// @return The projects contract.
     function PROJECTS() external view returns (IJBProjects);
 
+    /// @notice The cross-chain accounting policy configured for a project.
+    /// @param projectId The ID of the project.
+    /// @return policy The project's accounting policy.
+    function accountingPolicyOf(uint256 projectId) external view returns (JBAccountingPolicy memory policy);
+
     /// @notice All suckers for a project, INCLUDING deprecated entries that are no longer listed in `suckersOf`.
     /// @dev Used by consumers that need to detect "has any sucker ever peered to chain X?" — e.g. to prevent
     /// premature burn of bridgeable credit by `JBReferralSplitHook.burnUnbridgeableCreditFor`. Returns every key
@@ -82,6 +117,21 @@ interface IJBSuckerRegistry {
     /// @param projectId The ID of the project.
     /// @return The addresses of every sucker ever registered for `projectId`.
     function allSuckersOf(uint256 projectId) external view returns (address[] memory);
+
+    /// @notice Whether a sucker is explicitly allowed to supply accounting records for a specific peer chain when
+    /// ingress-path enforcement is enabled for the project.
+    /// @param projectId The ID of the project.
+    /// @param chainId The peer chain ID.
+    /// @param sucker The address of the sucker.
+    /// @return allowed Whether the `(chainId, sucker)` ingress path is allowed.
+    function isAllowedAccountingSuckerOf(
+        uint256 projectId,
+        uint256 chainId,
+        address sucker
+    )
+        external
+        view
+        returns (bool allowed);
 
     /// @notice Returns true if the specified sucker belongs to the project and was deployed through this registry.
     /// @param projectId The ID of the project to check for.
@@ -103,12 +153,37 @@ interface IJBSuckerRegistry {
         view
         returns (JBChainAccounting[] memory accounts);
 
+    /// @notice The coupled cumulative total supply and valued surplus across all qualifying remote peer chains for a
+    /// project, read in a single pass.
+    /// @dev Selects one winning `(sucker, chainId)` record per peer chain (active supersedes deprecated, strictly newer
+    /// timestamp wins) and reads both supply and valued surplus from that same winning record so the cash-out
+    /// denominator and numerator cannot decouple across suckers or snapshots. Applies the project's required-chain,
+    /// ingress-path, and clock-skew-safe staleness policies.
+    /// @param projectId The ID of the project.
+    /// @param currency The currency to value the combined surplus into.
+    /// @param decimals The decimal precision for the returned surplus value.
+    /// @return totalSupply The combined peer-chain total supply.
+    /// @return totalSurplus The combined peer-chain surplus valued into `currency` and `decimals`.
+    function remoteAccountingOf(
+        uint256 projectId,
+        uint256 currency,
+        uint256 decimals
+    )
+        external
+        view
+        returns (uint256 totalSupply, uint256 totalSurplus);
+
     /// @notice The cumulative total supply across all remote peer chains for a project.
-    /// @dev Aggregates over every (sucker, chain) pair and dedups per chain by freshest record. Silently skips suckers
-    /// and records that revert.
+    /// @dev Aggregates over every qualifying `(sucker, chain)` pair, dedups per chain by freshest record, and enforces
+    /// the project's accounting policy.
     /// @param projectId The ID of the project.
     /// @return totalSupply The combined peer chain total supply.
     function remoteTotalSupplyOf(uint256 projectId) external view returns (uint256 totalSupply);
+
+    /// @notice The required peer chain IDs configured for a project's aggregate accounting views.
+    /// @param projectId The ID of the project.
+    /// @return chainIds The required peer chain IDs.
+    function requiredPeerChainsOf(uint256 projectId) external view returns (uint256[] memory chainIds);
 
     /// @notice Reverts unless a token mapping can be chosen by a project.
     /// @dev Disable mappings never require owner approval. Non-native same-address mappings pass through directly.
@@ -260,6 +335,45 @@ interface IJBSuckerRegistry {
         bytes32[] calldata remoteTokens
     )
         external;
+
+    /// @notice Set or permanently seal the maximum peer-chain snapshot age allowed in aggregate accounting views for a
+    /// project.
+    /// @dev Unsealed updates require the project owner or `JBPermissionIds.DEPLOY_SUCKERS`. Setting `seal` to true is
+    /// irreversible and restricted to the project owner NFT holder.
+    /// @param projectId The ID of the project.
+    /// @param maxSnapshotAge The maximum allowed snapshot age in seconds, or zero to disable staleness checks.
+    /// @param seal Whether to permanently seal `maxSnapshotAge` against future changes.
+    function setAccountingMaxSnapshotAgeOf(uint256 projectId, uint48 maxSnapshotAge, bool seal) external;
+
+    /// @notice Set or permanently seal the required peer-chain trust set and ingress-path enforcement flag for a
+    /// project.
+    /// @dev Unsealed updates require the project owner or `JBPermissionIds.DEPLOY_SUCKERS`. Setting `seal` to true is
+    /// irreversible and restricted to the project owner NFT holder. Passing an empty `requiredChainIds` disables
+    /// required-chain enforcement. Configure allowed accounting suckers via `setAllowedAccountingSuckerOf` before
+    /// sealing when `enforceIngressPaths` is enabled.
+    /// @param projectId The ID of the project.
+    /// @param requiredChainIds The peer chain IDs required for aggregate accounting views (each must be non-zero and
+    /// not `block.chainid`).
+    /// @param enforceIngressPaths Whether aggregate accounting views only accept explicitly allowed `(chainId, sucker)`
+    /// pairs.
+    /// @param seal Whether to permanently seal the trust set, `enforceIngressPaths`, and allowed accounting suckers.
+    function setAccountingTrustSetOf(
+        uint256 projectId,
+        uint256[] calldata requiredChainIds,
+        bool enforceIngressPaths,
+        bool seal
+    )
+        external;
+
+    /// @notice Allow or disallow a registered project sucker as an accounting ingress path for a specific peer chain.
+    /// @dev Requires the project owner or `JBPermissionIds.DEPLOY_SUCKERS`, and reverts once the project's accounting
+    /// trust set is sealed.
+    /// @param projectId The ID of the project.
+    /// @param chainId The peer chain ID (must be non-zero and not `block.chainid`).
+    /// @param sucker The registered sucker address belonging to `projectId`.
+    /// @param allowed Whether `sucker` may supply accounting records for `chainId` when ingress-path enforcement is
+    /// enabled.
+    function setAllowedAccountingSuckerOf(uint256 projectId, uint256 chainId, address sucker, bool allowed) external;
 
     /// @notice Set the ETH fee (in wei) paid on each toRemote() call. Owner only.
     /// @param fee The new fee amount in wei.
