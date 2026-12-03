@@ -154,11 +154,12 @@ interface IJBSuckerRegistry {
         returns (JBChainAccounting[] memory accounts);
 
     /// @notice The coupled cumulative total supply and valued surplus across all qualifying remote peer chains for a
-    /// project, read in a single pass.
-    /// @dev Selects one winning `(sucker, chainId)` record per peer chain (active supersedes deprecated, strictly newer
-    /// timestamp wins) and reads both supply and valued surplus from that same winning record so the cash-out
-    /// denominator and numerator cannot decouple across suckers or snapshots. Applies the project's required-chain,
-    /// ingress-path, and clock-skew-safe staleness policies.
+    /// project.
+    /// @dev Selects one winning `(sucker, chainId)` record per peer chain from total supply reads (active supersedes
+    /// deprecated, strictly newer freshness key wins) and reads valued surplus from that exact same winning sucker so
+    /// the cash-out denominator and numerator cannot decouple across suckers or snapshots. When a chain's surplus
+    /// cannot be priced, its surplus conservatively contributes zero while its supply remains in `totalSupply`. Applies
+    /// the project's required-chain, ingress-path, and clock-skew-safe staleness policies.
     /// @param projectId The ID of the project.
     /// @param currency The currency to value the combined surplus into.
     /// @param decimals The decimal precision for the returned surplus value.
