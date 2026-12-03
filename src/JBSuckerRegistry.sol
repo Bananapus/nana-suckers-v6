@@ -13,12 +13,14 @@ import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ERC2771Context} from "@openzeppelin/contracts/metatx/ERC2771Context.sol";
 import {Context} from "@openzeppelin/contracts/utils/Context.sol";
 import {EnumerableMap} from "@openzeppelin/contracts/utils/structs/EnumerableMap.sol";
+import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 import {mulDiv} from "@prb/math/src/Common.sol";
 
 import {JBSuckerState} from "./enums/JBSuckerState.sol";
 import {IJBSucker} from "./interfaces/IJBSucker.sol";
 import {IJBSuckerDeployer} from "./interfaces/IJBSuckerDeployer.sol";
 import {IJBSuckerRegistry} from "./interfaces/IJBSuckerRegistry.sol";
+import {JBAccountingPolicy} from "./structs/JBAccountingPolicy.sol";
 import {JBChainAccounting} from "./structs/JBChainAccounting.sol";
 import {JBPeerChainContext} from "./structs/JBPeerChainContext.sol";
 import {JBPeerChainValue} from "./structs/JBPeerChainValue.sol";
@@ -34,6 +36,7 @@ import {RemoteValueParams} from "./structs/RemoteValueParams.sol";
 /// aggregate views of remote-chain balances, surplus, and token supply across all of a project's suckers.
 contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerRegistry {
     using EnumerableMap for EnumerableMap.AddressToUintMap;
+    using EnumerableSet for EnumerableSet.UintSet;
 
     //*********************************************************************//
     // --------------------------- custom errors ------------------------- //
@@ -44,6 +47,24 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
 
     /// @notice Thrown when a sucker deployment references a deployer that is not approved by this registry.
     error JBSuckerRegistry_InvalidDeployer(IJBSuckerDeployer deployer);
+
+    /// @notice Thrown when an accounting policy references chain 0 or the local chain ID as a remote peer chain.
+    error JBSuckerRegistry_InvalidRequiredChainId(uint256 chainId);
+
+    /// @notice Thrown when a required peer chain has no qualifying snapshot during an aggregate accounting read.
+    error JBSuckerRegistry_MissingPeerChainSnapshot(uint256 projectId, uint256 chainId);
+
+    /// @notice Thrown when an irreversible project accounting seal is attempted by a caller other than the project
+    /// owner.
+    error JBSuckerRegistry_NotProjectOwner(uint256 projectId, address owner, address caller);
+
+    /// @notice Thrown when a selected peer-chain snapshot exceeds the project's configured `maxSnapshotAge`.
+    error JBSuckerRegistry_StalePeerChainSnapshot(
+        uint256 projectId, uint256 chainId, uint256 snapshotTimestamp, uint48 maxSnapshotAge
+    );
+
+    /// @notice Thrown when attempting to modify `maxSnapshotAge` after the project's staleness policy has been sealed.
+    error JBSuckerRegistry_StalenessPolicySealed(uint256 projectId);
 
     /// @notice Thrown when an action references a sucker that is not registered to the given project.
     error JBSuckerRegistry_SuckerDoesNotBelongToProject(uint256 projectId, address sucker);
@@ -61,6 +82,10 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
 
     /// @notice Thrown when a project chooses an owner-gated token mapping that has not been approved.
     error JBSuckerRegistry_TokenMappingNotAllowed(address localToken, uint256 remoteChainId, bytes32 remoteToken);
+
+    /// @notice Thrown when attempting to modify the required peer-chain set, ingress-path enforcement, or allowed
+    /// accounting suckers after the project's trust set has been sealed.
+    error JBSuckerRegistry_TrustSetSealed(uint256 projectId);
 
     /// @notice Thrown when a sucker reports a zero peer chain ID and cannot identify a real peer chain.
     error JBSuckerRegistry_ZeroPeerChainId(address sucker);
@@ -109,6 +134,15 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
     // --------------------- public stored properties -------------------- //
     //*********************************************************************//
 
+    /// @notice Tracks whether a registered sucker is allowed to supply accounting records for a peer chain when a
+    /// project enables ingress-path enforcement.
+    /// @custom:param projectId The ID of the project.
+    /// @custom:param chainId The peer chain ID.
+    /// @custom:param sucker The address of the sucker.
+    mapping(uint256 projectId => mapping(uint256 chainId => mapping(address sucker => bool)))
+        public
+        override isAllowedAccountingSuckerOf;
+
     /// @notice Tracks whether the specified sucker deployer is approved by this registry.
     /// @custom:param deployer The address of the deployer to check.
     mapping(address deployer => bool) public override suckerDeployerIsAllowed;
@@ -128,6 +162,15 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
     //*********************************************************************//
     // --------------------- internal stored properties ------------------- //
     //*********************************************************************//
+
+    /// @notice Tracks each project's opt-in cross-chain accounting trust-set and staleness policy.
+    /// @custom:param projectId The ID of the project.
+    mapping(uint256 projectId => JBAccountingPolicy) internal _accountingPolicyOf;
+
+    /// @notice Tracks the explicit peer chain IDs required for a project's aggregate accounting reads when
+    /// `enforceRequiredChains` is enabled.
+    /// @custom:param projectId The ID of the project.
+    mapping(uint256 projectId => EnumerableSet.UintSet) internal _requiredPeerChainsOf;
 
     /// @notice Tracks the suckers for the specified project.
     /// @custom:param projectId The ID of the project whose suckers are tracked.
@@ -159,8 +202,161 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
     }
 
     //*********************************************************************//
+    // ---------------------- external transactions ---------------------- //
+    //*********************************************************************//
+
+    /// @notice Set or permanently seal the maximum peer-chain snapshot age allowed in aggregate accounting views for a
+    /// project.
+    /// @dev Unsealed updates require the project owner or `JBPermissionIds.DEPLOY_SUCKERS`. Setting `seal` to true is
+    /// irreversible and restricted to the project owner NFT holder.
+    /// @param projectId The ID of the project.
+    /// @param maxSnapshotAge The maximum allowed snapshot age in seconds, or zero to disable staleness checks.
+    /// @param seal Whether to permanently seal `maxSnapshotAge` against future changes.
+    function setAccountingMaxSnapshotAgeOf(uint256 projectId, uint48 maxSnapshotAge, bool seal) external override {
+        address projectOwner = PROJECTS.ownerOf(projectId);
+        address sender = _msgSender();
+
+        // Permanently sealing the staleness policy is irreversible, so only the project owner NFT holder may seal.
+        if (seal) {
+            if (sender != projectOwner) {
+                revert JBSuckerRegistry_NotProjectOwner({projectId: projectId, owner: projectOwner, caller: sender});
+            }
+        } else {
+            _requirePermissionFrom({
+                account: projectOwner, projectId: projectId, permissionId: JBPermissionIds.DEPLOY_SUCKERS
+            });
+        }
+
+        JBAccountingPolicy storage policy = _accountingPolicyOf[projectId];
+        if (policy.stalenessSealed) revert JBSuckerRegistry_StalenessPolicySealed({projectId: projectId});
+
+        policy.maxSnapshotAge = maxSnapshotAge;
+        if (seal) policy.stalenessSealed = true;
+
+        emit SetAccountingMaxSnapshotAge({
+            projectId: projectId, maxSnapshotAge: maxSnapshotAge, seal: seal, caller: sender
+        });
+    }
+
+    /// @notice Set or permanently seal the required peer-chain trust set and ingress-path enforcement flag for a
+    /// project.
+    /// @dev Unsealed updates require the project owner or `JBPermissionIds.DEPLOY_SUCKERS`. Setting `seal` to true is
+    /// irreversible and restricted to the project owner NFT holder. Passing an empty `requiredChainIds` disables
+    /// required-chain enforcement. Configure allowed accounting suckers via `setAllowedAccountingSuckerOf` before
+    /// sealing when `enforceIngressPaths` is enabled.
+    /// @param projectId The ID of the project.
+    /// @param requiredChainIds The peer chain IDs required for aggregate accounting views (each must be non-zero and
+    /// not `block.chainid`).
+    /// @param enforceIngressPaths Whether aggregate accounting views only accept explicitly allowed `(chainId, sucker)`
+    /// pairs.
+    /// @param seal Whether to permanently seal the trust set, `enforceIngressPaths`, and allowed accounting suckers.
+    function setAccountingTrustSetOf(
+        uint256 projectId,
+        uint256[] calldata requiredChainIds,
+        bool enforceIngressPaths,
+        bool seal
+    )
+        external
+        override
+    {
+        address projectOwner = PROJECTS.ownerOf(projectId);
+        address sender = _msgSender();
+
+        // Permanently sealing the trust set is irreversible, so only the project owner NFT holder may seal.
+        if (seal) {
+            if (sender != projectOwner) {
+                revert JBSuckerRegistry_NotProjectOwner({projectId: projectId, owner: projectOwner, caller: sender});
+            }
+        } else {
+            _requirePermissionFrom({
+                account: projectOwner, projectId: projectId, permissionId: JBPermissionIds.DEPLOY_SUCKERS
+            });
+        }
+
+        JBAccountingPolicy storage policy = _accountingPolicyOf[projectId];
+        if (policy.trustSetSealed) revert JBSuckerRegistry_TrustSetSealed({projectId: projectId});
+
+        // Replace the required peer-chain set atomically with the validated chain IDs.
+        EnumerableSet.UintSet storage requiredChains = _requiredPeerChainsOf[projectId];
+        requiredChains.clear();
+
+        uint256 count = requiredChainIds.length;
+        for (uint256 i; i < count;) {
+            uint256 chainId = requiredChainIds[i];
+            if (chainId == 0 || chainId == block.chainid) {
+                revert JBSuckerRegistry_InvalidRequiredChainId({chainId: chainId});
+            }
+            requiredChains.add(chainId);
+            unchecked {
+                ++i;
+            }
+        }
+
+        policy.enforceRequiredChains = count != 0;
+        policy.enforceIngressPaths = enforceIngressPaths;
+        if (seal) policy.trustSetSealed = true;
+
+        emit SetAccountingTrustSet({
+            projectId: projectId,
+            requiredChainIds: requiredChains.values(),
+            enforceIngressPaths: enforceIngressPaths,
+            seal: seal,
+            caller: sender
+        });
+    }
+
+    /// @notice Allow or disallow a registered project sucker as an accounting ingress path for a specific peer chain.
+    /// @dev Requires the project owner or `JBPermissionIds.DEPLOY_SUCKERS`, and reverts once the project's accounting
+    /// trust set is sealed.
+    /// @param projectId The ID of the project.
+    /// @param chainId The peer chain ID (must be non-zero and not `block.chainid`).
+    /// @param sucker The registered sucker address belonging to `projectId`.
+    /// @param allowed Whether `sucker` may supply accounting records for `chainId` when ingress-path enforcement is
+    /// enabled.
+    function setAllowedAccountingSuckerOf(
+        uint256 projectId,
+        uint256 chainId,
+        address sucker,
+        bool allowed
+    )
+        external
+        override
+    {
+        address projectOwner = PROJECTS.ownerOf(projectId);
+        _requirePermissionFrom({
+            account: projectOwner, projectId: projectId, permissionId: JBPermissionIds.DEPLOY_SUCKERS
+        });
+
+        if (_accountingPolicyOf[projectId].trustSetSealed) {
+            revert JBSuckerRegistry_TrustSetSealed({projectId: projectId});
+        }
+
+        if (chainId == 0 || chainId == block.chainid) {
+            revert JBSuckerRegistry_InvalidRequiredChainId({chainId: chainId});
+        }
+
+        (bool belongsToProject, uint256 val) = _suckersOf[projectId].tryGet(sucker);
+        if (!belongsToProject || (val != _SUCKER_EXISTS && val != _SUCKER_DEPRECATED && val != _SUCKER_ARCHIVED)) {
+            revert JBSuckerRegistry_SuckerDoesNotBelongToProject({projectId: projectId, sucker: sucker});
+        }
+
+        isAllowedAccountingSuckerOf[projectId][chainId][sucker] = allowed;
+
+        emit SetAllowedAccountingSucker({
+            projectId: projectId, chainId: chainId, sucker: sucker, allowed: allowed, caller: _msgSender()
+        });
+    }
+
+    //*********************************************************************//
     // ------------------------- external views -------------------------- //
     //*********************************************************************//
+
+    /// @notice The cross-chain accounting policy configured for a project.
+    /// @param projectId The ID of the project.
+    /// @return policy The project's accounting policy.
+    function accountingPolicyOf(uint256 projectId) external view override returns (JBAccountingPolicy memory policy) {
+        return _accountingPolicyOf[projectId];
+    }
 
     /// @notice All suckers for a project, INCLUDING deprecated entries that are no longer listed in `suckersOf`.
     /// @dev Used by consumers that need to detect "has any sucker ever peered to chain X?" — e.g. to prevent
@@ -241,16 +437,93 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
         }
     }
 
+    /// @notice The coupled cumulative total supply and valued surplus across all qualifying remote peer chains for a
+    /// project.
+    /// @dev Scans non-archived suckers once, applies the project's required-chain and ingress-path filters, and selects
+    /// one winning `(sucker, chainId)` record per peer chain from total supply reads (active supersedes deprecated,
+    /// strictly newer freshness key wins) without depending on price feeds. Enforces required-chain completeness and
+    /// clock-skew-safe staleness bounds against the selected records, then reads valued surplus from each chain's exact
+    /// same winning sucker so the cash-out denominator and numerator cannot decouple across suckers or snapshots. When
+    /// a chain's surplus cannot be priced (absent feed or zero price), its surplus conservatively contributes zero
+    /// while its supply remains in `totalSupply`.
+    /// @param projectId The ID of the project.
+    /// @param currency The currency to value the combined surplus into.
+    /// @param decimals The decimal precision for the returned surplus value.
+    /// @return totalSupply The combined peer-chain total supply.
+    /// @return totalSurplus The combined peer-chain surplus valued into `currency` and `decimals`.
+    function remoteAccountingOf(
+        uint256 projectId,
+        uint256 currency,
+        uint256 decimals
+    )
+        external
+        view
+        override
+        returns (uint256 totalSupply, uint256 totalSurplus)
+    {
+        address[] memory allSuckers = _suckersOf[projectId].keys();
+        JBAccountingPolicy memory policy = _accountingPolicyOf[projectId];
+
+        // Gather each non-archived sucker's known peer chains once, and size the per-chain dedup scratch by the total
+        // across them.
+        (uint256[][] memory chainIdsBySucker, uint256 totalChains) =
+            _peerChainIdsBySucker({projectId: projectId, allSuckers: allSuckers});
+        PeerValueScratch memory scratch = _peerValueScratch(totalChains);
+        address[] memory winningSuckers = new address[](totalChains);
+
+        uint256 len = allSuckers.length;
+        for (uint256 i; i < len;) {
+            (, uint256 val) = _suckersOf[projectId].tryGet(allSuckers[i]);
+            // Include active and deprecated suckers in aggregate economic views; archived suckers are excluded.
+            if (val == _SUCKER_EXISTS || val == _SUCKER_DEPRECATED) {
+                _accrueCoupledAccounting({
+                    scratch: scratch,
+                    winningSuckers: winningSuckers,
+                    sucker: allSuckers[i],
+                    chainIds: chainIdsBySucker[i],
+                    isActive: val == _SUCKER_EXISTS,
+                    projectId: projectId,
+                    policy: policy
+                });
+            }
+            unchecked {
+                ++i;
+            }
+        }
+
+        // Enforce required-chain completeness and clock-skew-safe staleness against the selected per-chain snapshots.
+        _validateAccountingPolicy({projectId: projectId, policy: policy, scratch: scratch});
+
+        // Sum every selected chain's supply and read surplus from that exact same winning sucker. When a chain's
+        // surplus cannot be priced, conservatively contribute zero surplus while keeping its supply in the denominator.
+        for (uint256 k; k < scratch.chainCount;) {
+            totalSupply += scratch.values[k];
+            (bool ok, JBPeerChainValue memory surplusRead) = _remoteValueOf({
+                sucker: winningSuckers[k],
+                chainId: scratch.chainIds[k],
+                projectId: projectId,
+                currency: currency,
+                decimals: decimals,
+                surplus: true
+            });
+            if (ok) totalSurplus += surplusRead.value;
+            unchecked {
+                ++k;
+            }
+        }
+    }
+
     /// @notice The cumulative total supply across all remote peer chains for a project.
     /// @dev Each sucker holds an accounting record per source chain it has heard about (its direct peer plus chains
-    /// gossiped through it), so this aggregates over every (sucker, chain) pair and dedups per chain. Includes
-    /// deprecated suckers only when no active sucker answers for the same peer chain, to prevent undercounting during
-    /// migration windows without letting stale deprecated records dominate live routes. Silently skips suckers and
-    /// records that revert.
+    /// gossiped through it), so this aggregates over every qualifying `(sucker, chain)` pair and dedups per chain.
+    /// Includes deprecated suckers only when no active sucker answers for the same peer chain, to prevent undercounting
+    /// during migration windows without letting stale deprecated records dominate live routes. Enforces the project's
+    /// required-chain, ingress-path, and clock-skew-safe staleness policies.
     /// @param projectId The ID of the project.
     /// @return totalSupply The combined peer chain total supply.
     function remoteTotalSupplyOf(uint256 projectId) external view override returns (uint256 totalSupply) {
         address[] memory allSuckers = _suckersOf[projectId].keys();
+        JBAccountingPolicy memory policy = _accountingPolicyOf[projectId];
 
         // Gather each non-archived sucker's known peer chains once, and size the per-chain dedup scratch by the total
         // across them.
@@ -267,15 +540,22 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
                 uint256[] memory chainIds = chainIdsBySucker[i];
                 uint256 numChains = chainIds.length;
                 for (uint256 c; c < numChains;) {
-                    // One call returns this chain's value, peer chain ID, and freshness key together. A revert
-                    // propagates: these totals price cash outs and loans, and a dropped chain would be an outcome the
-                    // gas chooser picks.
-                    scratch.chainCount = _recordPeerChainValue({
-                        scratch: scratch,
-                        read: IJBSucker(allSuckers[i]).peerChainTotalSupplyValue(chainIds[c]),
-                        sucker: allSuckers[i],
-                        isActive: isActive
-                    });
+                    uint256 chainId = chainIds[c];
+                    if (_isQualifyingPeerChain({
+                            projectId: projectId, policy: policy, chainId: chainId, sucker: allSuckers[i]
+                        })) {
+                        // One call returns this chain's value, peer chain ID, and freshness key together. A revert
+                        // propagates: these totals price cash outs and loans, and a dropped chain would be an outcome
+                        // the gas chooser picks.
+                        JBPeerChainValue memory read = IJBSucker(allSuckers[i]).peerChainTotalSupplyValue(chainId);
+                        if (read.snapshotTimestamp != 0 || read.value != 0) {
+                            scratch.chainCount = _recordPeerChainValue({
+                                scratch: scratch, read: read, sucker: allSuckers[i], isActive: isActive
+                            });
+                        } else if (read.peerChainId == 0) {
+                            revert JBSuckerRegistry_ZeroPeerChainId({sucker: allSuckers[i]});
+                        }
+                    }
                     unchecked {
                         ++c;
                     }
@@ -286,6 +566,9 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
             }
         }
 
+        // Enforce required-chain completeness and clock-skew-safe staleness against the selected per-chain snapshots.
+        _validateAccountingPolicy({projectId: projectId, policy: policy, scratch: scratch});
+
         // Sum the per-chain selected values.
         for (uint256 k; k < scratch.chainCount;) {
             totalSupply += scratch.values[k];
@@ -293,6 +576,13 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
                 ++k;
             }
         }
+    }
+
+    /// @notice The required peer chain IDs configured for a project's aggregate accounting views.
+    /// @param projectId The ID of the project.
+    /// @return chainIds The required peer chain IDs.
+    function requiredPeerChainsOf(uint256 projectId) external view override returns (uint256[] memory chainIds) {
+        return _requiredPeerChainsOf[projectId].values();
     }
 
     /// @notice Reverts unless a local-to-remote token mapping can be chosen by a project.
@@ -434,38 +724,104 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
     // ------------------------ internal views --------------------------- //
     //*********************************************************************//
 
-    /// @notice Values every known peer chain held by one sucker and folds each into the per-chain dedup scratch.
-    /// @dev Each (sucker, chain) is valued independently so a reverted sucker read or missing cross-currency price
-    /// feed drops only that one chain. Reads the sucker's chains itself, and is extracted from the aggregate view to
-    /// keep both stacks shallow.
+    /// @notice Values every qualifying known peer chain held by one sucker and folds each into the per-chain dedup
+    /// scratch.
+    /// @dev Each `(sucker, chain)` is valued independently so a missing cross-currency price feed drops only that one
+    /// chain. Extracted from the aggregate view to keep both stacks shallow.
     /// @param scratch The per-chain dedup scratch to fold values into.
     /// @param sucker The sucker whose chains to value.
+    /// @param chainIds The sucker's known peer chain IDs.
     /// @param isActive Whether the sucker is active (vs deprecated).
     /// @param params The invariant valuation parameters for this aggregation pass.
+    /// @param policy The project's accounting policy governing chain and ingress filtering.
     function _accrueChainValues(
         PeerValueScratch memory scratch,
         address sucker,
         uint256[] memory chainIds,
         bool isActive,
-        RemoteValueParams memory params
+        RemoteValueParams memory params,
+        JBAccountingPolicy memory policy
     )
         internal
         view
     {
         uint256 numChains = chainIds.length;
         for (uint256 c; c < numChains;) {
-            (bool ok, JBPeerChainValue memory value) = _remoteValueOf({
-                sucker: sucker,
-                chainId: chainIds[c],
-                projectId: params.projectId,
-                currency: params.currency,
-                decimals: params.decimals,
-                surplus: params.surplus
-            });
+            uint256 chainId = chainIds[c];
+            if (_isQualifyingPeerChain({projectId: params.projectId, policy: policy, chainId: chainId, sucker: sucker}))
+            {
+                (bool ok, JBPeerChainValue memory value) = _remoteValueOf({
+                    sucker: sucker,
+                    chainId: chainId,
+                    projectId: params.projectId,
+                    currency: params.currency,
+                    decimals: params.decimals,
+                    surplus: params.surplus
+                });
 
-            if (ok) {
-                scratch.chainCount =
-                    _recordPeerChainValue({scratch: scratch, read: value, sucker: sucker, isActive: isActive});
+                if (ok) {
+                    if (value.snapshotTimestamp != 0 || value.value != 0) {
+                        scratch.chainCount =
+                            _recordPeerChainValue({scratch: scratch, read: value, sucker: sucker, isActive: isActive});
+                    } else if (value.peerChainId == 0) {
+                        revert JBSuckerRegistry_ZeroPeerChainId({sucker: sucker});
+                    }
+                }
+            }
+
+            unchecked {
+                ++c;
+            }
+        }
+    }
+
+    /// @notice Reads total supply for every qualifying peer chain held by one sucker and records each winning
+    /// `(sucker, chainId)` pair into the coupled per-chain dedup scratch.
+    /// @dev Selecting winners from supply reads first never depends on price feeds, so an unpriceable remote context
+    /// cannot drop a chain's supply from the cash-out denominator.
+    /// @param scratch The per-chain dedup scratch storing chain IDs, winning supplies, timestamps, and active flags.
+    /// @param winningSuckers The parallel array storing each chain's winning sucker address.
+    /// @param sucker The sucker whose chains to read.
+    /// @param chainIds The sucker's known peer chain IDs.
+    /// @param isActive Whether the sucker is active (vs deprecated).
+    /// @param projectId The ID of the project.
+    /// @param policy The project's accounting policy governing chain and ingress filtering.
+    function _accrueCoupledAccounting(
+        PeerValueScratch memory scratch,
+        address[] memory winningSuckers,
+        address sucker,
+        uint256[] memory chainIds,
+        bool isActive,
+        uint256 projectId,
+        JBAccountingPolicy memory policy
+    )
+        internal
+        view
+    {
+        uint256 numChains = chainIds.length;
+        for (uint256 c; c < numChains;) {
+            uint256 chainId = chainIds[c];
+            if (_isQualifyingPeerChain({projectId: projectId, policy: policy, chainId: chainId, sucker: sucker})) {
+                // Read supply, peer chain ID, and freshness key directly without consulting price feeds, so an
+                // unpriceable asset can never drop a chain's supply from the cash-out denominator.
+                JBPeerChainValue memory supplyRead = IJBSucker(sucker).peerChainTotalSupplyValue(chainId);
+
+                // Skip never-synced empty sentinels so they cannot overwrite deprecated migration fallbacks or
+                // masquerade as synced snapshots under required-chain or staleness checks.
+                if (supplyRead.snapshotTimestamp != 0 || supplyRead.value != 0) {
+                    if (supplyRead.peerChainId == 0) revert JBSuckerRegistry_ZeroPeerChainId({sucker: sucker});
+                    scratch.chainCount = _recordCoupledPeerValue({
+                        scratch: scratch,
+                        winningSuckers: winningSuckers,
+                        sucker: sucker,
+                        chainId: supplyRead.peerChainId,
+                        supply: supplyRead.value,
+                        snapshotTimestamp: supplyRead.snapshotTimestamp,
+                        isActive: isActive
+                    });
+                } else if (supplyRead.peerChainId == 0) {
+                    revert JBSuckerRegistry_ZeroPeerChainId({sucker: sucker});
+                }
             }
 
             unchecked {
@@ -476,9 +832,9 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
 
     /// @notice The cumulative peer-chain balance or surplus across all of a project's peer chains, valued into a
     /// currency.
-    /// @dev Aggregates over every (sucker, chain) pair and dedups per chain by freshest record (active supersedes
-    /// deprecated), then sums the selected per-chain values. Shared by `totalRemoteBalanceOf` and
-    /// `totalRemoteSurplusOf`.
+    /// @dev Aggregates over every qualifying `(sucker, chain)` pair and dedups per chain by freshest record (active
+    /// supersedes deprecated), enforces the project's accounting policy, then sums the selected per-chain values.
+    /// Shared by `totalRemoteBalanceOf` and `totalRemoteSurplusOf`.
     /// @param projectId The ID of the project.
     /// @param currency The currency to value into.
     /// @param decimals The decimal precision for the returned value.
@@ -495,6 +851,7 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
         returns (uint256 total)
     {
         address[] memory allSuckers = _suckersOf[projectId].keys();
+        JBAccountingPolicy memory policy = _accountingPolicyOf[projectId];
 
         // Gather each non-archived sucker's known peer chains once, and size the per-chain dedup scratch by the total
         // across them.
@@ -514,13 +871,17 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
                     sucker: allSuckers[i],
                     chainIds: chainIdsBySucker[i],
                     isActive: val == _SUCKER_EXISTS,
-                    params: params
+                    params: params,
+                    policy: policy
                 });
             }
             unchecked {
                 ++i;
             }
         }
+
+        // Enforce required-chain completeness and clock-skew-safe staleness against the selected per-chain snapshots.
+        _validateAccountingPolicy({projectId: projectId, policy: policy, scratch: scratch});
 
         // Sum the per-chain selected values.
         for (uint256 k; k < scratch.chainCount;) {
@@ -563,6 +924,27 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
                 ++r;
             }
         }
+    }
+
+    /// @notice Returns whether a `(sucker, chainId)` pair passes the project's required-chain and ingress-path filters.
+    /// @param projectId The ID of the project.
+    /// @param policy The project's accounting policy.
+    /// @param chainId The peer chain ID reported by `sucker`.
+    /// @param sucker The sucker supplying the record.
+    /// @return qualifying True if the record may participate in aggregate accounting views.
+    function _isQualifyingPeerChain(
+        uint256 projectId,
+        JBAccountingPolicy memory policy,
+        uint256 chainId,
+        address sucker
+    )
+        internal
+        view
+        returns (bool qualifying)
+    {
+        if (policy.enforceRequiredChains && !_requiredPeerChainsOf[projectId].contains(chainId)) return false;
+        if (policy.enforceIngressPaths && !isAllowedAccountingSuckerOf[projectId][chainId][sucker]) return false;
+        return true;
     }
 
     /// @notice The calldata. Preferred to use over `msg.data`.
@@ -629,6 +1011,64 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
         scratch.values = new uint256[](len);
         scratch.snapshotTimestamps = new uint256[](len);
         scratch.hasActiveValue = new bool[](len);
+    }
+
+    /// @notice Records a winning `(sucker, supply, snapshotTimestamp)` entry for one peer chain into scratch space.
+    /// @dev Active suckers supersede deprecated fallbacks; among same-state suckers, only a strictly newer
+    /// `snapshotTimestamp` replaces the winner so subsequent surplus valuation reads the exact same sucker and
+    /// snapshot.
+    /// @param scratch The per-chain dedup scratch storing chain IDs, winning supplies, timestamps, and active flags.
+    /// @param winningSuckers The parallel array storing each chain's winning sucker address.
+    /// @param sucker The sucker supplying this record.
+    /// @param chainId The peer chain ID to record.
+    /// @param supply The peer chain's total supply from this sucker.
+    /// @param snapshotTimestamp The snapshot freshness key from this sucker.
+    /// @param isActive Whether the sucker is active (vs deprecated).
+    /// @return The updated number of populated chain entries.
+    function _recordCoupledPeerValue(
+        PeerValueScratch memory scratch,
+        address[] memory winningSuckers,
+        address sucker,
+        uint256 chainId,
+        uint256 supply,
+        uint256 snapshotTimestamp,
+        bool isActive
+    )
+        internal
+        pure
+        returns (uint256)
+    {
+        for (uint256 j; j < scratch.chainCount;) {
+            if (scratch.chainIds[j] == chainId) {
+                if (isActive) {
+                    // An active sucker supersedes a deprecated fallback, or a strictly staler active record.
+                    if (!scratch.hasActiveValue[j] || snapshotTimestamp > scratch.snapshotTimestamps[j]) {
+                        scratch.values[j] = supply;
+                        scratch.snapshotTimestamps[j] = snapshotTimestamp;
+                        winningSuckers[j] = sucker;
+                    }
+                    scratch.hasActiveValue[j] = true;
+                } else if (!scratch.hasActiveValue[j] && snapshotTimestamp > scratch.snapshotTimestamps[j]) {
+                    // Deprecated suckers only fill the gap until an active record for this chain is observed.
+                    scratch.values[j] = supply;
+                    scratch.snapshotTimestamps[j] = snapshotTimestamp;
+                    winningSuckers[j] = sucker;
+                }
+                return scratch.chainCount;
+            }
+            unchecked {
+                ++j;
+            }
+        }
+
+        scratch.chainIds[scratch.chainCount] = chainId;
+        scratch.values[scratch.chainCount] = supply;
+        scratch.snapshotTimestamps[scratch.chainCount] = snapshotTimestamp;
+        scratch.hasActiveValue[scratch.chainCount] = isActive;
+        winningSuckers[scratch.chainCount] = sucker;
+        unchecked {
+            return scratch.chainCount + 1;
+        }
     }
 
     /// @notice Records one source chain's accounting record into a per-chain gather scratch, keeping the freshest.
@@ -920,6 +1360,70 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
         // amount in `toCurrency`.
         converted = mulDiv({x: converted, y: 10 ** _PRICE_FIDELITY, denominator: price});
         ok = true;
+    }
+
+    /// @notice Enforces the project's required-chain completeness and clock-skew-safe snapshot staleness policy against
+    /// the selected per-chain records in `scratch`.
+    /// @dev Extracts the Unix timestamp from the upper 128 bits of each packed freshness key (`(timestamp << 128) |
+    /// sequence`). Fails closed if the decoded timestamp is zero, and uses
+    /// `block.timestamp > snapshotTime && block.timestamp - snapshotTime > maxSnapshotAge` so a remote chain whose
+    /// clock is slightly ahead of local `block.timestamp` never underflows or falsely reverts.
+    /// @param projectId The ID of the project.
+    /// @param policy The project's accounting policy.
+    /// @param scratch The selected per-chain IDs and snapshot freshness keys from the current aggregation pass.
+    function _validateAccountingPolicy(
+        uint256 projectId,
+        JBAccountingPolicy memory policy,
+        PeerValueScratch memory scratch
+    )
+        internal
+        view
+    {
+        if (policy.enforceRequiredChains) {
+            EnumerableSet.UintSet storage requiredChains = _requiredPeerChainsOf[projectId];
+            uint256 requiredCount = requiredChains.length();
+            for (uint256 r; r < requiredCount;) {
+                uint256 requiredChainId = requiredChains.at(r);
+                bool found;
+                for (uint256 k; k < scratch.chainCount;) {
+                    if (scratch.chainIds[k] == requiredChainId) {
+                        found = true;
+                        break;
+                    }
+                    unchecked {
+                        ++k;
+                    }
+                }
+                if (!found) {
+                    revert JBSuckerRegistry_MissingPeerChainSnapshot({projectId: projectId, chainId: requiredChainId});
+                }
+                unchecked {
+                    ++r;
+                }
+            }
+        }
+
+        if (policy.maxSnapshotAge != 0) {
+            for (uint256 k; k < scratch.chainCount;) {
+                // Decode the Unix timestamp packed into the upper 128 bits of the freshness key. A zero decoded
+                // timestamp indicates an unencoded freshness key and fails closed.
+                uint256 snapshotTime = scratch.snapshotTimestamps[k] >> 128;
+                if (
+                    snapshotTime == 0
+                        || (block.timestamp > snapshotTime && block.timestamp - snapshotTime > policy.maxSnapshotAge)
+                ) {
+                    revert JBSuckerRegistry_StalePeerChainSnapshot({
+                        projectId: projectId,
+                        chainId: scratch.chainIds[k],
+                        snapshotTimestamp: snapshotTime,
+                        maxSnapshotAge: policy.maxSnapshotAge
+                    });
+                }
+                unchecked {
+                    ++k;
+                }
+            }
+        }
     }
 
     //*********************************************************************//
