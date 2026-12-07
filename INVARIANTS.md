@@ -118,11 +118,11 @@ DEPRECATED           block.timestamp >= deprecatedAfter
 
 ## B.5 Registry-gated deployment
 
-- `JBSuckerRegistry.deploySuckersFor(projectId, salt, configurations[])` requires `JBPermissionIds.DEPLOY_SUCKERS` against the project owner (`JBSuckerRegistry.sol:1021-1089`).
-- Every non-zero `peer` field, including one equal to the registry's own address, additionally requires `JBPermissionIds.SET_SUCKER_PEER`. Only `peer == bytes32(0)` (the deterministic same-address peer) is covered by `DEPLOY_SUCKERS` alone; an explicit remote authority is treated as a separate elevation.
+- `JBSuckerRegistry.deploySuckersFor(projectId, salt, configurations[])` requires `JBPermissionIds.DEPLOY_SUCKERS` against the project owner (`JBSuckerRegistry.sol:1025-1114`).
+- Every non-zero `peer` field, including one equal to the registry's own address, additionally requires `JBPermissionIds.SET_SUCKER_PEER`. Only `peer == bytes32(0)` (the deterministic same-address peer) is covered by project-scoped `DEPLOY_SUCKERS` alone; an explicit remote authority or a wildcard (`projectId == 0`) `DEPLOY_SUCKERS` grant without project-scoped `DEPLOY_SUCKERS` also requires `SET_SUCKER_PEER` (or `ROOT`).
 - Each `configuration.deployer` must be on the registry allowlist.
 - Initial mappings in `configuration.mappings` still pass through the registry's owner-gated token-pair allowlist. `DEPLOY_SUCKERS` bypasses the project's separate `MAP_SUCKER_TOKEN` permission for initial setup, not the registry-owner approval required for native/native or different-address routes.
-- The salt is mixed with `_msgSender()` (`keccak256(abi.encode(sender, salt))`) so the same project deploying from different EOAs on different chains gets different sucker addresses — the same-address peer assumption breaks deliberately rather than silently routing to a wrong peer.
+- The salt is mixed with both `projectOwner` and `_msgSender()` (`keccak256(abi.encode(projectOwner, sender, salt))`) so a delegated operator cannot pair a victim project with an attacker-owned project on a remote chain, and a remote operator cannot collide with a deployment initiated directly by `projectOwner`.
 
 ---
 
@@ -263,8 +263,8 @@ Ownable registry. Tracks per-project sucker inventory + deployer allowlist + own
 
 ### Per-project permissioned
 
-- **`deploySuckersFor(uint256 projectId, bytes32 salt, JBSuckerDeployerConfig[] calldata configurations)`** — `JBSuckerRegistry.sol:1021-1089`. `DEPLOY_SUCKERS` against the project owner; every non-zero `peer` (including the registry's own address) also requires `SET_SUCKER_PEER`.
-  - **Invariant:** salt mixed with `_msgSender()`; deployer must be on allowlist; sucker recorded as `_SUCKER_EXISTS`; initial token mappings applied via `sucker.mapTokens(configuration.mappings)`.
+- **`deploySuckersFor(uint256 projectId, bytes32 salt, JBSuckerDeployerConfig[] calldata configurations)`** — `JBSuckerRegistry.sol:1025-1114`. Project-scoped `DEPLOY_SUCKERS` against the project owner (wildcard `projectId == 0` `DEPLOY_SUCKERS` without project-scoped permission also requires `SET_SUCKER_PEER` or `ROOT`); every non-zero `peer` (including the registry's own address) also requires `SET_SUCKER_PEER`.
+  - **Invariant:** salt mixed with `(projectOwner, _msgSender(), salt)`; deployer must be on allowlist; sucker recorded as `_SUCKER_EXISTS`; initial token mappings applied via `sucker.mapTokens(configuration.mappings)`.
 
 ### Permissionless
 
@@ -338,7 +338,7 @@ Ownable registry. Tracks per-project sucker inventory + deployer allowlist + own
 
 - **Bridge counterparties** (Optimism `CrossDomainMessenger`, Arbitrum `Bridge`/`Outbox`/`ArbSys`, Chainlink CCIP `Router`) are immutable at sucker deploy time and trusted for message authenticity. A compromise of the AMB compromises every sucker that uses it. CCIP router cannot be rotated — Chainlink router rotation would brick the sucker.
 
-- **Default same-address peer (`_peer == bytes32(0)` ⇒ `_toBytes32(address(this))`)** assumes deterministic cross-chain deployment via the same deployer + same salt. The registry's salt mixing with `_msgSender()` makes this property a deliberate user-controlled invariant — different EOAs deploying on different chains will get different sucker addresses and the default-peer symmetry will not hold. `deploySuckersFor` requires `SET_SUCKER_PEER` for every non-zero explicit peer, including the registry's own address; only `peer == bytes32(0)` needs `DEPLOY_SUCKERS` alone.
+- **Default same-address peer (`_peer == bytes32(0)` ⇒ `_toBytes32(address(this))`)** assumes deterministic cross-chain deployment via the same deployer + same salt + same `projectOwner` + same caller. Mixing both `projectOwner` and `_msgSender()` into the registry salt prevents a delegated `DEPLOY_SUCKERS` operator from deploying a colliding peer under an attacker-owned remote project, and prevents remote operators from hijacking an owner's direct deployment. `deploySuckersFor` requires `SET_SUCKER_PEER` for every non-zero explicit peer (including the registry's own address) and for wildcard-only (`projectId == 0`) `DEPLOY_SUCKERS` grants.
 
 - **Controller must exist on the destination chain.** `_handleClaim` calls `controllerOf(projectId).mintTokensOf(...)`. If the destination project / controller does not exist, claims permanently revert. This is a deployment hazard, not an invariant a contract can enforce.
 
