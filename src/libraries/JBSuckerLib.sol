@@ -356,7 +356,14 @@ library JBSuckerLib {
         }
     }
 
-    /// @notice Return the project's controller if it exists and advertises the controller interface.
+    /// @notice Return the project's controller if it exists and advertises either both narrow accounting-reader
+    /// interfaces or the full controller interface.
+    /// @dev Probing `IJBController.totalTokenSupplyWithReservedTokensOf.selector`
+    /// (`type(IJBTokenSupplyReader).interfaceId`) together with `IJBController.currentRulesetOf.selector`
+    /// (`type(IJBCurrentRulesetReader).interfaceId`) keeps
+    /// deployed suckers compatible across future `JBController` upgrades even when the full `IJBController` interface
+    /// ID changes, while guaranteeing both reads used during peer-chain snapshots are supported. Also accepts
+    /// controllers that advertise `type(IJBController).interfaceId`.
     /// @param directory The JB directory to look up the controller.
     /// @param projectId The project ID.
     /// @return controller The project's controller, or zero if the lookup is not supported.
@@ -364,8 +371,14 @@ library JBSuckerLib {
         IERC165 controllerIERC165 = directory.controllerOf(projectId);
         if (address(controllerIERC165) == address(0)) return IJBController(address(0));
 
-        // A controller that does not implement the interface contributes no supply; one whose reads revert reverts.
-        if (controllerIERC165.supportsInterface(type(IJBController).interfaceId)) {
+        // A controller that does not implement either both single-function reader IDs (`IJBTokenSupplyReader` and
+        // `IJBCurrentRulesetReader`) or the full `IJBController` ID contributes no supply; one whose reads revert
+        // reverts.
+        if (
+            (controllerIERC165.supportsInterface(IJBController.totalTokenSupplyWithReservedTokensOf.selector)
+                    && controllerIERC165.supportsInterface(IJBController.currentRulesetOf.selector))
+                || controllerIERC165.supportsInterface(type(IJBController).interfaceId)
+        ) {
             controller = IJBController(address(controllerIERC165));
         }
     }
