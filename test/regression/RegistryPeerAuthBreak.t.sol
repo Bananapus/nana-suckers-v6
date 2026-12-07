@@ -173,7 +173,7 @@ contract RegressionRegistryPeerAuthBreakTest is Test, TestBaseWorkflow, IERC721R
     }
 
     function _predictRegistrySucker(JBSuckerRegistry registry, bytes32 salt) internal view returns (address) {
-        bytes32 registrySalt = keccak256(abi.encode(address(this), salt));
+        bytes32 registrySalt = keccak256(abi.encode(address(this), address(this), salt));
         bytes32 deployerSalt = keccak256(abi.encodePacked(address(registry), registrySalt));
         return LibClone.predictDeterministicAddress({
             implementation: address(deployer.singleton()), salt: deployerSalt, deployer: address(deployer)

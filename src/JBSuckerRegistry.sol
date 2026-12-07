@@ -1011,11 +1011,14 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
     /// its deployer, registered in this registry, and immediately configured with its token mappings. Multiple suckers
     /// targeting the same peer chain are allowed for bridge resilience. The caller must have `DEPLOY_SUCKERS`
     /// permission, which also authorizes the initial token mappings in each deployment configuration.
-    /// @dev `DEPLOY_SUCKERS` alone covers only configurations with `peer == bytes32(0)`. Every configuration with a
-    /// non-zero `peer`, including this registry's own address, also requires `SET_SUCKER_PEER`.
+    /// @dev Project-scoped `DEPLOY_SUCKERS` alone covers only configurations with `peer == bytes32(0)`. Every
+    /// configuration with a non-zero `peer`, including this registry's own address, also requires `SET_SUCKER_PEER`.
+    /// A delegated operator holding only wildcard (`projectId == 0`) `DEPLOY_SUCKERS` also requires `SET_SUCKER_PEER`
+    /// (or `ROOT`), preventing a wildcard grant from pairing against an unsolicited project launched for
+    /// `projectOwner` on a remote chain.
     /// @param projectId The ID of the project to deploy suckers for.
-    /// @param salt The deployment salt. For the suckers to be peers, this must be the same value on
-    /// each chain where suckers are deployed.
+    /// @param salt The deployment salt. Mixed with both `projectOwner` and `_msgSender()` so default same-address
+    /// peers require the same project owner and caller on both chains.
     /// @param configurations The sucker deployer configs to use to deploy the suckers.
     /// @return suckers The addresses of the deployed suckers.
     function deploySuckersFor(
@@ -1027,8 +1030,8 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
         override
         returns (address[] memory suckers)
     {
-        // Cache the project owner so deployment and explicit-peer authorization are both checked against the same
-        // project authority, not a delegated operator.
+        // Cache the project owner so deployment, salt derivation, and explicit-peer authorization are all bound to the
+        // same project authority, not a delegated operator.
         address projectOwner = PROJECTS.ownerOf(projectId);
 
         // `DEPLOY_SUCKERS` authorizes creating suckers and applying their launch-time token mappings.
@@ -1036,17 +1039,37 @@ contract JBSuckerRegistry is ERC2771Context, Ownable, JBPermissioned, IJBSuckerR
             account: projectOwner, projectId: projectId, permissionId: JBPermissionIds.DEPLOY_SUCKERS
         });
 
+        // Cache _msgSender() to avoid redundant calls in permission checks and the loop.
+        address sender = _msgSender();
+
+        // A wildcard `projectId == 0` `DEPLOY_SUCKERS` grant applies to any project `projectOwner` owns, including an
+        // unsolicited project permissionlessly launched for `projectOwner` on a remote chain. Require `SET_SUCKER_PEER`
+        // (or `ROOT`) unless the caller is `projectOwner` or holds project-scoped `DEPLOY_SUCKERS`.
+        if (
+            sender != projectOwner
+                && !PERMISSIONS.hasPermission({
+                    operator: sender,
+                    account: projectOwner,
+                    projectId: projectId,
+                    permissionId: JBPermissionIds.DEPLOY_SUCKERS,
+                    includeRoot: true,
+                    includeWildcardProjectId: false
+                })
+        ) {
+            _requirePermissionFrom({
+                account: projectOwner, projectId: projectId, permissionId: JBPermissionIds.SET_SUCKER_PEER
+            });
+        }
+
         // Create an array to store the suckers as they are deployed.
         suckers = new address[](configurations.length);
 
-        // Cache _msgSender() to avoid redundant calls in the loop.
-        address sender = _msgSender();
-
-        // Calculate the salt using the sender's address and the provided `salt`.
-        // This is an intentional part of the same-address peer invariant: if projects deploy suckers from
-        // different sender addresses on different chains, the resulting sucker addresses will differ and the
-        // default peer symmetry assumption will not hold.
-        salt = keccak256(abi.encode(sender, salt));
+        // Mix both `projectOwner` and `sender` into the CREATE2 salt:
+        // - `projectOwner` prevents a delegated operator from deploying a matching default same-address peer for an
+        //   attacker-owned project on a remote chain.
+        // - `sender` prevents a remote operator from colliding with a deployment initiated directly by `projectOwner`
+        //   and keeps cross-chain symmetry explicit to matching callers.
+        salt = keccak256(abi.encode(projectOwner, sender, salt));
 
         // Iterate through the configurations and deploy the suckers.
         for (uint256 i; i < configurations.length;) {

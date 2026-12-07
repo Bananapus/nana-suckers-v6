@@ -23,10 +23,14 @@ import {IJBSuckerDeployer} from "../../src/interfaces/IJBSuckerDeployer.sol";
 import {JBSuckerRegistry} from "../../src/JBSuckerRegistry.sol";
 import {JBOptimismSucker} from "../../src/JBOptimismSucker.sol";
 import {JBOptimismSuckerDeployer} from "../../src/deployers/JBOptimismSuckerDeployer.sol";
+import {JBChainAccounting} from "../../src/structs/JBChainAccounting.sol";
+import {JBInboxTreeRoot} from "../../src/structs/JBInboxTreeRoot.sol";
+import {JBMessageRoot} from "../../src/structs/JBMessageRoot.sol";
 import {JBTokenMapping} from "../../src/structs/JBTokenMapping.sol";
 import {JBSuckerDeployerConfig} from "../../src/structs/JBSuckerDeployerConfig.sol";
 import {IOPMessenger} from "../../src/interfaces/IOPMessenger.sol";
 import {IOPStandardBridge} from "../../src/interfaces/IOPStandardBridge.sol";
+import {LibClone} from "solady/src/utils/LibClone.sol";
 
 /// @notice Regression test for the explicit-peer permission gate in `JBSuckerRegistry.deploySuckersFor`.
 /// @dev Before the fix, any caller with `DEPLOY_SUCKERS` could pass an arbitrary `configuration.peer`. That peer
@@ -189,6 +193,138 @@ contract RegistrySetSuckerPeerGateTest is Test, TestBaseWorkflow, IERC721Receive
         assertEq(IJBSucker(suckers[0]).peer(), registryPeer, "approved explicit peer should be stored");
     }
 
+    /// @notice An operator with only `DEPLOY_SUCKERS` cannot collide a victim project's default peer address by
+    /// deploying a sucker for their own project with the same salt on a peer chain.
+    function test_defaultPeer_crossOwnerOperatorCannotCollideWithOwnProject() external {
+        bytes32 sharedSalt = keccak256("cross-owner-collision");
+        JBSuckerDeployerConfig[] memory configs = _configsWithPeer(bytes32(0));
+
+        // Step 1: Operator deploys a default-peer sucker for the victim project.
+        vm.prank(opsOperator);
+        address victimSucker =
+            registry.deploySuckersFor({projectId: projectId, salt: sharedSalt, configurations: configs})[0];
+
+        // Step 2: Operator launches an attacker-owned project and deploys a default-peer sucker with the same salt.
+        uint256 attackerProjectId = _launchProjectFor(opsOperator);
+        vm.prank(opsOperator);
+        address attackerSucker =
+            registry.deploySuckersFor({projectId: attackerProjectId, salt: sharedSalt, configurations: configs})[0];
+
+        assertNotEq(victimSucker, attackerSucker, "cross-owner operator must not get colliding sucker addresses");
+        assertEq(IJBSucker(victimSucker).peer(), bytes32(uint256(uint160(victimSucker))));
+
+        // Step 3: Even if the attacker sucker sends a cross-chain root, the victim sucker rejects it.
+        vm.mockCall(
+            MESSENGER, abi.encodeWithSelector(IOPMessenger.xDomainMessageSender.selector), abi.encode(attackerSucker)
+        );
+        vm.prank(MESSENGER);
+        vm.expectRevert(
+            abi.encodeWithSelector(bytes4(keccak256("JBSucker_NotPeer(bytes32)")), bytes32(uint256(uint160(MESSENGER))))
+        );
+        JBOptimismSucker(payable(victimSucker))
+            .fromRemote(
+                JBMessageRoot({
+                version: 1,
+                token: bytes32(uint256(uint160(JBConstants.NATIVE_TOKEN))),
+                amount: 0,
+                remoteRoot: JBInboxTreeRoot({nonce: 1, root: bytes32(uint256(1))}),
+                accounts: new JBChainAccounting[](0)
+            })
+            );
+    }
+
+    /// @notice A wildcard (`projectId == 0`) `DEPLOY_SUCKERS` grant without `SET_SUCKER_PEER` cannot deploy suckers
+    /// for unsolicited projects permissionlessly launched for `projectOwner`.
+    function test_defaultPeer_wildcardDeploySuckersRevertsWithoutSetSuckerPeer() external {
+        address wildcardOperator = makeAddr("wildcardOperator");
+        uint8[] memory ids = new uint8[](1);
+        ids[0] = JBPermissionIds.DEPLOY_SUCKERS;
+        jbPermissions()
+            .setPermissionsFor({
+            account: projectOwner,
+            permissionsData: JBPermissionsData({operator: wildcardOperator, projectId: 0, permissionIds: ids})
+        });
+
+        // Permissionlessly launch an unsolicited project owned by `projectOwner`.
+        uint256 unsolicitedProjectId = _launchProjectFor(projectOwner);
+        JBSuckerDeployerConfig[] memory configs = _configsWithPeer(bytes32(0));
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                JBPermissioned.JBPermissioned_Unauthorized.selector,
+                projectOwner,
+                wildcardOperator,
+                unsolicitedProjectId,
+                JBPermissionIds.SET_SUCKER_PEER
+            )
+        );
+        vm.prank(wildcardOperator);
+        registry.deploySuckersFor({
+            projectId: unsolicitedProjectId, salt: keccak256("wildcard-unsolicited"), configurations: configs
+        });
+    }
+
+    /// @notice Wildcard `DEPLOY_SUCKERS` paired with `SET_SUCKER_PEER`, as well as wildcard `ROOT`, remain allowed.
+    function test_defaultPeer_wildcardDeploySuckersWithSetSuckerPeerOrRootSucceeds() external {
+        address wildcardPeerOp = makeAddr("wildcardPeerOp");
+        jbPermissions()
+            .setPermissionsFor({
+            account: projectOwner,
+            permissionsData: JBPermissionsData({
+            operator: wildcardPeerOp,
+            projectId: 0,
+            permissionIds: _ids({a: JBPermissionIds.DEPLOY_SUCKERS, b: JBPermissionIds.SET_SUCKER_PEER})
+        })
+        });
+
+        address wildcardRootOp = makeAddr("wildcardRootOp");
+        uint8[] memory rootIds = new uint8[](1);
+        rootIds[0] = JBPermissionIds.ROOT;
+        jbPermissions()
+            .setPermissionsFor({
+            account: projectOwner,
+            permissionsData: JBPermissionsData({operator: wildcardRootOp, projectId: 0, permissionIds: rootIds})
+        });
+
+        JBSuckerDeployerConfig[] memory configs = _configsWithPeer(bytes32(0));
+
+        vm.prank(wildcardPeerOp);
+        address[] memory peerSuckers = registry.deploySuckersFor({
+            projectId: projectId, salt: keccak256("wildcard-peer"), configurations: configs
+        });
+        assertEq(peerSuckers.length, 1);
+
+        vm.prank(wildcardRootOp);
+        address[] memory rootSuckers = registry.deploySuckersFor({
+            projectId: projectId, salt: keccak256("wildcard-root"), configurations: configs
+        });
+        assertEq(rootSuckers.length, 1);
+    }
+
+    /// @notice Keeping `sender` alongside `projectOwner` in the salt prevents an operator from colliding with a
+    /// deployment initiated directly by `projectOwner` using the same salt.
+    function test_defaultPeer_operatorCannotCollideWithOwnerDirectDeployment() external {
+        bytes32 sharedSalt = keccak256("owner-vs-operator");
+        JBSuckerDeployerConfig[] memory configs = _configsWithPeer(bytes32(0));
+
+        address ownerSucker =
+            registry.deploySuckersFor({projectId: projectId, salt: sharedSalt, configurations: configs})[0];
+
+        vm.prank(opsOperator);
+        address operatorSucker =
+            registry.deploySuckersFor({projectId: projectId, salt: sharedSalt, configurations: configs})[0];
+
+        assertNotEq(ownerSucker, operatorSucker, "operator must not collide with owner direct deployment");
+
+        // Verify exact deterministic CREATE2 formula `(projectOwner, sender, salt)` for cross-chain tooling.
+        bytes32 expectedRegistrySalt = keccak256(abi.encode(projectOwner, opsOperator, sharedSalt));
+        bytes32 expectedDeployerSalt = keccak256(abi.encodePacked(address(registry), expectedRegistrySalt));
+        address predictedOperatorSucker = LibClone.predictDeterministicAddress({
+            implementation: address(deployer.singleton()), salt: expectedDeployerSalt, deployer: address(deployer)
+        });
+        assertEq(operatorSucker, predictedOperatorSucker, "operator sucker address should match owner+sender salt");
+    }
+
     function _configsWithPeer(bytes32 peer) internal view returns (JBSuckerDeployerConfig[] memory configs) {
         JBTokenMapping[] memory mappings = new JBTokenMapping[](1);
         mappings[0] = JBTokenMapping({
@@ -218,6 +354,10 @@ contract RegistrySetSuckerPeerGateTest is Test, TestBaseWorkflow, IERC721Receive
     }
 
     function _launchProject() internal returns (uint256) {
+        return _launchProjectFor(projectOwner);
+    }
+
+    function _launchProjectFor(address owner) internal returns (uint256) {
         JBRulesetMetadata memory metadata = JBRulesetMetadata({
             reservedPercent: JBConstants.MAX_RESERVED_PERCENT / 2,
             cashOutTaxRate: 0,
@@ -271,7 +411,7 @@ contract RegistrySetSuckerPeerGateTest is Test, TestBaseWorkflow, IERC721Receive
 
         return jbController()
             .launchProjectFor({
-            owner: projectOwner,
+            owner: owner,
             projectUri: "registry-set-sucker-peer-gate",
             rulesetConfigurations: rulesets,
             terminalConfigurations: terminals,
